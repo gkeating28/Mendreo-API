@@ -1,0 +1,71 @@
+from django.core.validators import MinValueValidator
+from django.db import models
+
+from ..image.models import Image
+from ..consumer.models import Consumer
+from ..utils import Constants
+from ..utils.Fields import CharIDField, EnumField
+from ..utils.Models import SmartModel
+
+
+class Badge(SmartModel):
+    """A catalogue award. Progress is counted from live rows, never stored here."""
+
+    id = CharIDField(primary_key=True, prefix="bdg_")
+
+    title = models.CharField(max_length=255)
+    description = models.TextField(blank=True, default="")
+    image = models.ForeignKey(
+        Image,
+        related_name="badges",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+    )
+    rule = EnumField(options=Constants.BADGE_RULES)
+    threshold = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+    status = EnumField(
+        options=Constants.BADGE_STATUSES,
+        default=Constants.BADGE_STATUS_DRAFT,
+    )
+    order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["order", "id"]
+
+    def __str__(self):
+        return "Badge: {}".format(self.id)
+
+    def get_permission_key(self):
+        """Role checks pass the view in as this argument. Reuse exercises for now."""
+        return "exercises"
+
+
+class BadgeAward(SmartModel):
+    """One award of one badge to one consumer. seen_at stays null until they open it."""
+
+    id = CharIDField(primary_key=True, prefix="bawd_")
+
+    consumer = models.ForeignKey(
+        Consumer,
+        related_name="badge_awards",
+        on_delete=models.CASCADE,
+    )
+    badge = models.ForeignKey(
+        Badge,
+        related_name="awards",
+        on_delete=models.CASCADE,
+    )
+    awarded_at = models.DateTimeField()
+    seen_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["consumer", "badge"],
+                name="uniq_badge_award_consumer_badge",
+            ),
+        ]
+
+    def __str__(self):
+        return "BadgeAward: {}".format(self.id)

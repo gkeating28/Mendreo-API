@@ -152,6 +152,8 @@ LIVE_RISK_LEVELS = [
 ]
 
 # Stamped without the rating pass. Resume and POST /messages treat it as closed.
+CLOSE_REASON_CLIENT = "client"
+CLOSE_REASON_INACTIVITY = "inactivity"
 CLOSE_REASON_HIGH_RISK = "high_risk"
 HIGH_RISK_CLOSED_CODE = "high_risk_closed"
 
@@ -495,6 +497,25 @@ EXERCISE_STATUSES = [
     EXERCISE_STATUS_DRAFT,
     EXERCISE_STATUS_ARCHIVED,
     EXERCISE_STATUS_PUBLISHED
+]
+
+# Badges reuse the exercises permission key. Status is draft or published only.
+BADGE_STATUS_DRAFT = "draft"
+BADGE_STATUS_PUBLISHED = "published"
+BADGE_STATUSES = [
+    BADGE_STATUS_DRAFT,
+    BADGE_STATUS_PUBLISHED,
+]
+
+BADGE_RULE_EXERCISE_RUNS = "exercise_runs"
+BADGE_RULE_CHAT_SESSIONS = "chat_sessions"
+BADGE_RULE_CHECK_INS = "check_ins"
+BADGE_RULE_REFLECTED_RUNS = "reflected_runs"
+BADGE_RULES = [
+    BADGE_RULE_EXERCISE_RUNS,
+    BADGE_RULE_CHAT_SESSIONS,
+    BADGE_RULE_CHECK_INS,
+    BADGE_RULE_REFLECTED_RUNS,
 ]
 
 # spacing is to preserve final prompt
