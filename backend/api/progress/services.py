@@ -734,6 +734,11 @@ def submit_check_in(consumer, anxiety_answers, positive_emotion_answers) -> dict
     except IntegrityError as exc:
         raise CheckInAlreadySubmitted() from exc
 
+    from ..badge.services import schedule_badge_evaluation
+    from ..utils.Constants import BADGE_RULE_CHECK_INS
+
+    schedule_badge_evaluation(consumer, BADGE_RULE_CHECK_INS)
+
     return {
         "submitted_on": today.isoformat(),
         "submitted_today": True,

@@ -115,6 +115,10 @@ class List(SmartPaginationAPIView):
             from ..run.services import mark_reflected
 
             mark_reflected(source_run)
+            from ..badge.services import schedule_badge_evaluation
+            from ..utils.Constants import BADGE_RULE_REFLECTED_RUNS
+
+            schedule_badge_evaluation(source_run.consumer_id, BADGE_RULE_REFLECTED_RUNS)
         session = SessionDetailSerializer.optimise(
             Session.objects.filter(id=session.id)
         ).first()

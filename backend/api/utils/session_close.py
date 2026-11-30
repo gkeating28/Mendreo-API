@@ -14,6 +14,27 @@ def enabled() -> bool:
     return True
 
 
+def _schedule_chat_badges(session, reason: str) -> None:
+    """Award chat badges after a client or inactivity close. Never raises.
+
+    Plain objects used by close tests are not sessions, so they are skipped.
+    """
+    from .Constants import BADGE_RULE_CHAT_SESSIONS, CLOSE_REASON_CLIENT, CLOSE_REASON_INACTIVITY
+
+    if reason not in (CLOSE_REASON_CLIENT, CLOSE_REASON_INACTIVITY):
+        return
+    from django.db.models import Model
+
+    if not isinstance(session, Model):
+        return
+    consumer_id = getattr(session, "consumer_id", None)
+    if not consumer_id:
+        return
+    from ..badge.services import schedule_badge_evaluation
+
+    schedule_badge_evaluation(consumer_id, BADGE_RULE_CHAT_SESSIONS)
+
+
 def close_session(session, reason: str):
     """Close once. A second call does not rate or extract again.
 
@@ -43,6 +64,7 @@ def close_session(session, reason: str):
                         "Run summary written after early close for %s",
                         session.id,
                     )
+        _schedule_chat_badges(session, reason)
         return session
 
     session.closed_at = timezone.now()
@@ -52,6 +74,7 @@ def close_session(session, reason: str):
     )
 
     if getattr(session, "authoring_test", False):
+        _schedule_chat_badges(session, reason)
         return session
 
     # A greeting the user never answered is not a conversation to summarise.
@@ -77,6 +100,7 @@ def close_session(session, reason: str):
                 session.id,
                 type(exc).__name__,
             )
+    _schedule_chat_badges(session, reason)
     return session
 
 

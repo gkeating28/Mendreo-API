@@ -89,6 +89,10 @@ class RunReflectionFinish(SmartAPIView):
         if not session:
             return Response({"detail": "Run not found."}, status=status.HTTP_404_NOT_FOUND)
         mark_reflected(session)
+        from ..badge.services import schedule_badge_evaluation
+        from ..utils.Constants import BADGE_RULE_REFLECTED_RUNS
+
+        schedule_badge_evaluation(consumer, BADGE_RULE_REFLECTED_RUNS)
         return Response(
             serialize_run(session, include_transcript=True),
             status=status.HTTP_200_OK,
