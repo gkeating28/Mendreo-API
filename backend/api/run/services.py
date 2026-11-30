@@ -5,11 +5,15 @@ from __future__ import annotations
 import re
 
 from django.db.models import Prefetch
+from django.utils import timezone
 
 from ..message.models import Message
 from ..session.models import Session, SessionStep
 from ..utils.completion import is_usable_completion_result
 from .models import SUMMARY_STEP_ID, ExerciseReflection
+
+# Opening line both clients send when they talk a finished run through.
+TALK_THROUGH_PREFIX = "I'd like to talk through"
 
 BASIS_KEYWORDS = {
     "Work": (
@@ -337,10 +341,78 @@ def serialize_run(session: Session, include_transcript: bool) -> dict:
         "basis": basis,
         "topic": topic,
         "completedAt": completed.isoformat() if completed else None,
+        "reflectionStartedAt": (
+            session.reflection_started_at.isoformat() if session.reflection_started_at else None
+        ),
+        "reflectedAt": session.reflected_at.isoformat() if session.reflected_at else None,
         "steps": steps,
         "reflections": reflections,
         "runSummary": session.run_summary if isinstance(session.run_summary, dict) else None,
     }
+
+
+def mark_reflection_started(session, when=None):
+    """Set reflection_started_at once. A later call does not write."""
+    if session.reflection_started_at is not None:
+        return False
+    session.reflection_started_at = when or timezone.now()
+    session.save(update_fields=["reflection_started_at", "updated_at"])
+    return True
+
+
+def mark_reflected(session, when=None):
+    """Set reflected_at once, and reflection_started_at if it is still null.
+
+    Both stamps use the same time. A later call does not write.
+    """
+    stamp = when or timezone.now()
+    updates = []
+    if session.reflected_at is None:
+        session.reflected_at = stamp
+        updates.append("reflected_at")
+    if session.reflection_started_at is None:
+        session.reflection_started_at = stamp
+        updates.append("reflection_started_at")
+    if not updates:
+        return False
+    updates.append("updated_at")
+    session.save(update_fields=updates)
+    return True
+
+
+def reflection_evidence_at(run):
+    """Earliest saved note or talk-through chat for this run. None when neither exists.
+
+    A note counts when its text is non-empty, including step_id "summary".
+    Deleted notes are already hidden by the default manager. A talk-through
+    counts when a general chat points at this run and a consumer message
+    begins with the talk-through line. The chat's created_at is the time.
+    """
+    times = []
+    notes = ExerciseReflection.objects.filter(session=run).only("text", "created_at")
+    for note in notes:
+        if (note.text or "").strip():
+            times.append(note.created_at)
+    talk_ids = (
+        Message.objects.filter(
+            session__source_run=run,
+            session__exercise__isnull=True,
+            sender__consumer_id__isnull=False,
+        )
+        .exclude(text="")
+        .values_list("session_id", "text", "session__created_at")
+    )
+    seen = set()
+    for session_id, text, created_at in talk_ids:
+        if session_id in seen:
+            continue
+        if not (text or "").lstrip().startswith(TALK_THROUGH_PREFIX):
+            continue
+        seen.add(session_id)
+        times.append(created_at)
+    if not times:
+        return None
+    return min(times)
 
 
 def completed_runs_queryset(consumer, include_messages=False):

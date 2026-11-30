@@ -1,16 +1,20 @@
 import inspect
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
+from io import StringIO
 from types import SimpleNamespace
 
+from django.core.management import call_command
 from django.test import SimpleTestCase
 from django.utils import timezone
 from rest_framework import status
 
 from ..utils.BaseTest import BaseTest
-from ..utils.manager import General
+from ..utils.manager import Auth, General
 from ..TestCase import TestCase
 from ...message.models import Message
 from ...participant.models import Participant
+from ...run.models import SUMMARY_STEP_ID, ExerciseReflection
+from ...run.services import TALK_THROUGH_PREFIX
 from ...session.models import Session, SessionStep
 from ...run import services as run_services
 
@@ -140,6 +144,8 @@ class ReflectRunApiTests(BaseTest):
         self.assertEqual(run["exerciseId"], exercise.id)
         self.assertEqual(run["topic"], "The team restructure in October")
         self.assertEqual(run["basis"], "Work")
+        self.assertIsNone(run["reflectionStartedAt"])
+        self.assertIsNone(run["reflectedAt"])
         self.assertFalse(run["steps"][0].get("transcript"))
 
         detail = TestCase._get(
@@ -147,6 +153,11 @@ class ReflectRunApiTests(BaseTest):
             access_token=self.consumer_one_access_token,
         )
         self.assertEqual(detail.status_code, status.HTTP_200_OK, detail.json)
+        self.assertIsNone(detail.json["reflectionStartedAt"])
+        self.assertIsNone(detail.json["reflectedAt"])
+        session.refresh_from_db()
+        self.assertIsNone(session.reflection_started_at)
+        self.assertIsNone(session.reflected_at)
         transcript = detail.json["steps"][0]["transcript"]
         self.assertGreaterEqual(len(transcript), 1)
         guide_message = Message.objects.get(session=session, text="What's the worry?")
@@ -201,3 +212,161 @@ class ReflectRunApiTests(BaseTest):
         )
         self.assertEqual(listed.status_code, status.HTTP_200_OK, listed.json)
         self.assertEqual(listed.json["count"], 0)
+
+
+class ReflectionStateTests(BaseTest):
+    def endpoint(self):
+        return "runs"
+
+    def _complete_run(self):
+        exercise = General.create_exercise()
+        session = Session.objects.create(
+            consumer=self.consumer_one,
+            exercise=exercise,
+            completed=True,
+            current_step_no=exercise.steps_no,
+            total_steps_no=exercise.steps_no,
+            completed_at=timezone.now(),
+        )
+        return session
+
+    def _post_state(self, session, action, token=None):
+        return TestCase._post(
+            f"/runs/{session.id}/reflection/{action}",
+            {},
+            access_token=token or self.consumer_one_access_token,
+        )
+
+    def test_other_users_run_is_not_found(self):
+        session = self._complete_run()
+        other = Auth.create_consumer()
+        token = Auth.get_access_token(other.user)
+        for action in ("start", "finish"):
+            response = self._post_state(session, action, token)
+            self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND, response.json)
+            self.assertEqual(response.json["detail"], "Run not found.")
+        session.refresh_from_db()
+        self.assertIsNone(session.reflection_started_at)
+        self.assertIsNone(session.reflected_at)
+
+    def test_start_and_finish_are_idempotent_and_finish_fills_started(self):
+        session = self._complete_run()
+        started = self._post_state(session, "start")
+        self.assertEqual(started.status_code, status.HTTP_200_OK, started.json)
+        self.assertIsNotNone(started.json["reflectionStartedAt"])
+        self.assertIsNone(started.json["reflectedAt"])
+        session.refresh_from_db()
+        first_started = session.reflection_started_at
+        first_updated = session.updated_at
+
+        again = self._post_state(session, "start")
+        self.assertEqual(again.status_code, status.HTTP_200_OK, again.json)
+        self.assertEqual(again.json["reflectionStartedAt"], started.json["reflectionStartedAt"])
+        session.refresh_from_db()
+        self.assertEqual(session.reflection_started_at, first_started)
+        self.assertEqual(session.updated_at, first_updated)
+
+        finished = self._post_state(session, "finish")
+        self.assertEqual(finished.status_code, status.HTTP_200_OK, finished.json)
+        self.assertEqual(finished.json["reflectionStartedAt"], started.json["reflectionStartedAt"])
+        self.assertIsNotNone(finished.json["reflectedAt"])
+        session.refresh_from_db()
+        reflected = session.reflected_at
+        updated = session.updated_at
+
+        second = self._post_state(session, "finish")
+        self.assertEqual(second.json["reflectedAt"], finished.json["reflectedAt"])
+        session.refresh_from_db()
+        self.assertEqual(session.reflected_at, reflected)
+        self.assertEqual(session.reflection_started_at, first_started)
+        self.assertEqual(session.updated_at, updated)
+
+        fresh = self._complete_run()
+        closed = self._post_state(fresh, "finish")
+        self.assertEqual(closed.status_code, status.HTTP_200_OK, closed.json)
+        self.assertEqual(closed.json["reflectionStartedAt"], closed.json["reflectedAt"])
+        fresh.refresh_from_db()
+        self.assertIsNotNone(fresh.reflection_started_at)
+        self.assertEqual(fresh.reflection_started_at, fresh.reflected_at)
+
+    def test_talk_through_stamps_the_run_once(self):
+        session = self._complete_run()
+        opened = TestCase._post(
+            "/sessions",
+            {"runId": session.id},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(opened.status_code, status.HTTP_201_CREATED, opened.json)
+        session.refresh_from_db()
+        self.assertIsNotNone(session.reflected_at)
+        self.assertEqual(session.reflection_started_at, session.reflected_at)
+        stamped = session.reflected_at
+
+        TestCase._post(
+            "/sessions",
+            {"runId": session.id},
+            access_token=self.consumer_one_access_token,
+        )
+        session.refresh_from_db()
+        self.assertEqual(session.reflected_at, stamped)
+        self.assertEqual(session.reflection_started_at, stamped)
+
+    def test_backfill_dry_run_changes_nothing_and_apply_is_idempotent(self):
+        session = self._complete_run()
+        older = timezone.now() - timedelta(days=5)
+        newer = timezone.now() - timedelta(days=2)
+        note = ExerciseReflection.objects.create(
+            session=session,
+            consumer=self.consumer_one,
+            step_id=SUMMARY_STEP_ID,
+            text="Still thinking about it",
+        )
+        ExerciseReflection.objects.filter(id=note.id).update(created_at=newer)
+        chat = Session.objects.create(
+            consumer=self.consumer_one,
+            source_run=session,
+            exercise=None,
+        )
+        Session.objects.filter(id=chat.id).update(created_at=older)
+        chat.refresh_from_db()
+        note.refresh_from_db()
+        speaker, _agent = Participant.create_participants(chat)
+        Message.objects.create(
+            session=chat,
+            sender=speaker,
+            text=f"{TALK_THROUGH_PREFIX} this exercise",
+        )
+        blank = ExerciseReflection.objects.create(
+            session=session,
+            consumer=self.consumer_one,
+            step_id="step-blank",
+            text="   ",
+        )
+        blank.delete()
+
+        dry = StringIO()
+        call_command("backfill_reflected_runs", stdout=dry)
+        session.refresh_from_db()
+        self.assertIsNone(session.reflected_at)
+        self.assertIsNone(session.reflection_started_at)
+        self.assertIn("candidates 1", dry.getvalue())
+        self.assertIn("updated 0", dry.getvalue())
+        self.assertNotIn(session.id, dry.getvalue())
+
+        applied = StringIO()
+        call_command("backfill_reflected_runs", "--apply", stdout=applied)
+        session.refresh_from_db()
+        self.assertEqual(session.reflected_at, chat.created_at)
+        self.assertEqual(session.reflection_started_at, chat.created_at)
+        self.assertLess(session.reflected_at, note.created_at)
+        self.assertIn("candidates 1", applied.getvalue())
+        self.assertIn("updated 1", applied.getvalue())
+        self.assertNotIn(session.id, applied.getvalue())
+
+        second = StringIO()
+        call_command("backfill_reflected_runs", "--apply", stdout=second)
+        session.refresh_from_db()
+        self.assertEqual(session.reflected_at, chat.created_at)
+        self.assertEqual(session.reflection_started_at, chat.created_at)
+        self.assertIn("candidates 0", second.getvalue())
+        self.assertIn("updated 0", second.getvalue())

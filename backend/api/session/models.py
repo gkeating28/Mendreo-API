@@ -61,6 +61,10 @@ class Session(SmartModel):
     pre_exercise_completed_at = models.DateTimeField(null=True, blank=True)
     # When the exercise run itself finished (heatmap / Progress activity day).
     completed_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Set once when the person opens the reflection. Never cleared.
+    reflection_started_at = models.DateTimeField(null=True, blank=True)
+    # Set once when they finish the reflection or talk it through. Never cleared.
+    reflected_at = models.DateTimeField(null=True, blank=True)
 
     # Stored for the later state machine. Chat flow does not read these yet.
     state = EnumField(options=Constants.SESSION_STATES, default=Constants.SESSION_STATE_GENERAL)

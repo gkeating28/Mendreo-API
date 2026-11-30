@@ -112,6 +112,9 @@ class List(SmartPaginationAPIView):
         if source_run is not None:
             session.source_run = source_run
             session.save(update_fields=["source_run", "updated_at"])
+            from ..run.services import mark_reflected
+
+            mark_reflected(source_run)
         session = SessionDetailSerializer.optimise(
             Session.objects.filter(id=session.id)
         ).first()
