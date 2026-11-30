@@ -22,7 +22,7 @@ jobs:
       app: ${{ steps.env-condition.outputs.app_name }}
 
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs:
       - env-selector
     environment:
