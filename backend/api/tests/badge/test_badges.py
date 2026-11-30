@@ -1,0 +1,674 @@
+from contextlib import contextmanager
+from datetime import date
+from io import StringIO
+from unittest.mock import patch
+
+from django.core.management import call_command
+from django.test import TestCase
+from django.utils import timezone
+from rest_framework import status
+
+from api.badge.models import Badge, BadgeAward
+from api.badge.services import (
+    count_chat_sessions,
+    count_check_ins,
+    count_exercise_runs,
+    count_reflected_runs,
+    evaluate_badges,
+    progress_for,
+)
+from api.image.models import Image
+from api.image.serializers import ImageListSerializer
+from api.message.models import Message
+from api.mood.models import MoodEntry
+from api.participant.models import Participant
+from api.permissions.models import Permissions
+from api.progress.models import ScaleSubmission
+from api.progress.services import submit_check_in
+from api.role.models import Role
+from api.session.models import Session
+from api.utils import Constants
+from api.utils.session_close import close_session
+
+from ..TestCase import TestCase as ApiTestCase
+from ..utils.BaseTest import BaseTest
+from ..utils.manager import Auth
+from ..utils.test_session_progress import _consumer, _exercise
+
+
+def _badge(rule, threshold=1, *, status=None, order=1, title="Badge", image=None):
+    return Badge.objects.create(
+        title=title,
+        description="",
+        rule=rule,
+        threshold=threshold,
+        status=status or Constants.BADGE_STATUS_PUBLISHED,
+        order=order,
+        image=image,
+    )
+
+
+def _run(consumer, exercise, **kwargs):
+    fields = dict(
+        consumer=consumer,
+        exercise=exercise,
+        completed=True,
+        abandoned=False,
+        authoring_test=False,
+        completed_at=timezone.now(),
+    )
+    fields.update(kwargs)
+    return Session.objects.create(**fields)
+
+
+def _speak(session, text="hello", *, consumer=True):
+    user, agent = Participant.create_participants(session)
+    sender = user if consumer else agent
+    return Message.objects.create(session=session, sender=sender, text=text)
+
+
+@contextmanager
+def _quiet_close():
+    with (
+        patch("api.utils.session_close._rate"),
+        patch("api.utils.session_close._extract_pending_question"),
+        patch("api.utils.session_close._update_exercise_summary"),
+        patch("api.utils.session_close._update_run_summary"),
+    ):
+        yield
+
+
+class BadgeCountTests(TestCase):
+    def setUp(self):
+        self.consumer = _consumer()
+        self.exercise = _exercise(1)
+
+    def test_exercise_runs_count_completed_only(self):
+        _run(self.consumer, self.exercise)
+        _run(self.consumer, self.exercise)
+        _run(self.consumer, self.exercise, abandoned=True)
+        _run(self.consumer, self.exercise, authoring_test=True)
+        _run(self.consumer, self.exercise, completed=False, completed_at=None)
+        Session.objects.create(consumer=self.consumer, exercise=None, completed=True)
+
+        self.assertEqual(count_exercise_runs(self.consumer), 2)
+
+    def test_chat_sessions_require_a_consumer_message_and_a_normal_close(self):
+        def chat(**kwargs):
+            text = kwargs.pop("text", "hello")
+            speaker = kwargs.pop("speaker", "consumer")
+            session = Session.objects.create(consumer=self.consumer, exercise=None, **kwargs)
+            if speaker == "consumer":
+                _speak(session, text, consumer=True)
+            elif speaker == "agent":
+                _speak(session, text, consumer=False)
+            return session
+
+        closed = dict(closed_at=timezone.now(), close_reason=Constants.CLOSE_REASON_CLIENT)
+        chat(**closed)
+        chat(**closed, text="")
+        chat(**closed, speaker="agent")
+        chat(**closed, speaker=None)
+        chat(closed_at=None, close_reason=None)
+        chat(
+            closed_at=timezone.now(),
+            close_reason=Constants.CLOSE_REASON_HIGH_RISK,
+        )
+        chat(
+            closed_at=timezone.now(),
+            close_reason=Constants.CLOSE_REASON_INACTIVITY,
+        )
+        chat(**closed, authoring_test=True)
+        exercise_chat = _run(self.consumer, self.exercise)
+        exercise_chat.closed_at = timezone.now()
+        exercise_chat.close_reason = Constants.CLOSE_REASON_CLIENT
+        exercise_chat.save(update_fields=["closed_at", "close_reason", "updated_at"])
+        _speak(exercise_chat, "done")
+
+        # client + inactivity. Blank, agent-only, unclosed, high risk,
+        # authoring, and the exercise run are excluded.
+        self.assertEqual(count_chat_sessions(self.consumer), 2)
+
+    def test_check_ins_are_distinct_scale_days(self):
+        ScaleSubmission.objects.create(
+            consumer=self.consumer,
+            scale_type=Constants.SCALE_TYPE_ANXIETY,
+            total_score=4,
+            submitted_on=date(2026, 11, 1),
+        )
+        ScaleSubmission.objects.create(
+            consumer=self.consumer,
+            scale_type=Constants.SCALE_TYPE_POSITIVE_EMOTION,
+            total_score=6,
+            submitted_on=date(2026, 11, 1),
+        )
+        ScaleSubmission.objects.create(
+            consumer=self.consumer,
+            scale_type=Constants.SCALE_TYPE_ANXIETY,
+            total_score=2,
+            submitted_on=date(2026, 11, 2),
+        )
+        MoodEntry.objects.create(consumer=self.consumer, mood_score=4, note="ok")
+        Session.objects.create(
+            consumer=self.consumer,
+            exercise=self.exercise,
+            pre_exercise_completed_at=timezone.now(),
+            pre_exercise_prompt_summary="A bit tense",
+        )
+
+        self.assertEqual(count_check_ins(self.consumer), 2)
+
+    def test_reflected_runs_are_finished_reflections_on_completed_runs(self):
+        _run(self.consumer, self.exercise, reflected_at=timezone.now())
+        _run(self.consumer, self.exercise, reflected_at=None)
+        _run(self.consumer, self.exercise, reflected_at=timezone.now(), abandoned=True)
+        _run(
+            self.consumer,
+            self.exercise,
+            reflected_at=timezone.now(),
+            authoring_test=True,
+        )
+        Session.objects.create(
+            consumer=self.consumer,
+            exercise=None,
+            reflected_at=timezone.now(),
+            completed=True,
+        )
+
+        self.assertEqual(count_reflected_runs(self.consumer), 1)
+
+
+class BadgeAwardTests(TestCase):
+    def setUp(self):
+        self.consumer = _consumer()
+        self.exercise = _exercise(1)
+
+    def test_award_is_idempotent_and_drafts_are_never_awarded(self):
+        published = _badge(Constants.BADGE_RULE_EXERCISE_RUNS, 2, title="Two runs")
+        draft = _badge(
+            Constants.BADGE_RULE_EXERCISE_RUNS,
+            1,
+            status=Constants.BADGE_STATUS_DRAFT,
+            order=2,
+            title="Draft",
+        )
+        _run(self.consumer, self.exercise)
+
+        self.assertEqual(evaluate_badges(self.consumer, Constants.BADGE_RULE_EXERCISE_RUNS), 0)
+        self.assertFalse(BadgeAward.objects.exists())
+
+        _run(self.consumer, self.exercise)
+        self.assertEqual(evaluate_badges(self.consumer, Constants.BADGE_RULE_EXERCISE_RUNS), 1)
+        self.assertEqual(evaluate_badges(self.consumer, Constants.BADGE_RULE_EXERCISE_RUNS), 0)
+        award = BadgeAward.objects.get(consumer=self.consumer, badge=published)
+        self.assertIsNone(award.seen_at)
+        self.assertFalse(BadgeAward.objects.filter(badge=draft).exists())
+
+        draft.status = Constants.BADGE_STATUS_PUBLISHED
+        draft.save(update_fields=["status", "updated_at"])
+        self.assertEqual(evaluate_badges(self.consumer, Constants.BADGE_RULE_EXERCISE_RUNS), 1)
+        self.assertEqual(BadgeAward.objects.filter(consumer=self.consumer).count(), 2)
+
+    def test_progress_is_ordered_capped_and_only_this_consumer(self):
+        image = Image.objects.create(
+            created_by=self.consumer.user,
+            original="https://cdn.example/badge.png",
+            name="badge.png",
+            width=8,
+            height=8,
+            uploaded=True,
+        )
+        near = _badge(
+            Constants.BADGE_RULE_EXERCISE_RUNS,
+            2,
+            order=1,
+            title="Near",
+            image=image,
+        )
+        _badge(Constants.BADGE_RULE_EXERCISE_RUNS, 5, order=2, title="Far")
+        _badge(
+            Constants.BADGE_RULE_EXERCISE_RUNS,
+            1,
+            status=Constants.BADGE_STATUS_DRAFT,
+            order=0,
+            title="Hidden",
+        )
+        for _ in range(3):
+            _run(self.consumer, self.exercise)
+        other = _consumer()
+
+        rows = progress_for(self.consumer)
+        self.assertEqual([row["title"] for row in rows], ["Near", "Far"])
+        self.assertEqual(rows[0]["image"], ImageListSerializer().get_original(image))
+        self.assertEqual(rows[0]["progress"], {"current": 2, "target": 2})
+        self.assertEqual(rows[1]["progress"], {"current": 3, "target": 5})
+        self.assertFalse(rows[0]["earned"])
+        self.assertIsNone(rows[0]["awardedAt"])
+        self.assertFalse(rows[0]["seen"])
+
+        evaluate_badges(self.consumer, Constants.BADGE_RULE_EXERCISE_RUNS)
+        earned = progress_for(self.consumer)[0]
+        self.assertTrue(earned["earned"])
+        self.assertIsNotNone(earned["awardedAt"])
+        self.assertFalse(earned["seen"])
+        self.assertEqual(earned["id"], near.id)
+
+        other_rows = progress_for(other)
+        self.assertFalse(other_rows[0]["earned"])
+        self.assertIsNone(other_rows[0]["awardedAt"])
+        self.assertEqual(other_rows[0]["progress"]["current"], 0)
+
+
+class BadgeHookTests(TestCase):
+    def setUp(self):
+        self.consumer = _consumer()
+        self.exercise = _exercise(1)
+
+    def test_mark_completed_awards_exercise_runs_and_a_crash_does_not_undo_it(self):
+        _badge(Constants.BADGE_RULE_EXERCISE_RUNS, 1)
+        session = Session.objects.create(
+            consumer=self.consumer,
+            exercise=self.exercise,
+            completed=False,
+        )
+        with _quiet_close(), self.captureOnCommitCallbacks(execute=True):
+            session.mark_completed()
+        session.refresh_from_db()
+        self.assertTrue(session.completed)
+        self.assertEqual(BadgeAward.objects.filter(consumer=self.consumer).count(), 1)
+        self.assertIsNone(BadgeAward.objects.get(consumer=self.consumer).seen_at)
+
+        authoring = Session.objects.create(
+            consumer=self.consumer,
+            exercise=self.exercise,
+            completed=False,
+            authoring_test=True,
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            authoring.mark_completed()
+        authoring.refresh_from_db()
+        self.assertFalse(authoring.completed)
+        self.assertEqual(BadgeAward.objects.filter(consumer=self.consumer).count(), 1)
+
+        broken = Session.objects.create(
+            consumer=self.consumer,
+            exercise=self.exercise,
+            completed=False,
+        )
+        with (
+            patch("api.badge.services.evaluate_badges", side_effect=RuntimeError("badge boom")),
+            _quiet_close(),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            broken.mark_completed()
+        broken.refresh_from_db()
+        self.assertTrue(broken.completed)
+        self.assertIsNotNone(broken.completed_at)
+
+    def test_close_awards_chat_badges_and_a_crash_leaves_the_session_closed(self):
+        _badge(Constants.BADGE_RULE_CHAT_SESSIONS, 1)
+
+        def open_chat(text="hello"):
+            session = Session.objects.create(consumer=self.consumer, exercise=None)
+            if text is not None:
+                _speak(session, text)
+            return session
+
+        counted = open_chat()
+        with _quiet_close(), self.captureOnCommitCallbacks(execute=True):
+            close_session(counted, "client")
+        counted.refresh_from_db()
+        self.assertEqual(counted.close_reason, "client")
+        self.assertEqual(BadgeAward.objects.count(), 1)
+
+        empty = open_chat(text=None)
+        with self.captureOnCommitCallbacks(execute=True):
+            close_session(empty, "inactivity")
+        self.assertEqual(BadgeAward.objects.count(), 1)
+
+        risky = open_chat()
+        with _quiet_close(), self.captureOnCommitCallbacks(execute=True):
+            close_session(risky, "high_risk")
+        risky.refresh_from_db()
+        self.assertEqual(risky.close_reason, "high_risk")
+        self.assertEqual(BadgeAward.objects.count(), 1)
+
+        crashed = open_chat("still here")
+        with (
+            patch("api.badge.services.evaluate_badges", side_effect=RuntimeError("badge boom")),
+            _quiet_close(),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            close_session(crashed, "client")
+        crashed.refresh_from_db()
+        self.assertIsNotNone(crashed.closed_at)
+        self.assertEqual(crashed.close_reason, "client")
+
+    def test_submit_check_in_awards_and_a_crash_still_saves_the_scales(self):
+        _badge(Constants.BADGE_RULE_CHECK_INS, 1)
+        with self.captureOnCommitCallbacks(execute=True):
+            payload = submit_check_in(self.consumer, [1, 1, 1, 1, 1], [1, 0, 1, 0, 1])
+        self.assertTrue(payload["submitted_today"])
+        self.assertEqual(BadgeAward.objects.count(), 1)
+        self.assertEqual(count_check_ins(self.consumer), 1)
+
+        other = _consumer()
+        _badge(Constants.BADGE_RULE_CHECK_INS, 1, order=2, title="Again")
+        with (
+            patch("api.badge.services.evaluate_badges", side_effect=RuntimeError("badge boom")),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            crashed = submit_check_in(other, [1, 1, 1, 1, 1], [1, 1, 1, 1, 1])
+        self.assertEqual(crashed["submitted_on"], payload["submitted_on"])
+        self.assertEqual(ScaleSubmission.objects.filter(consumer=other).count(), 2)
+        self.assertFalse(BadgeAward.objects.filter(consumer=other).exists())
+
+
+class BadgeBackfillTests(TestCase):
+    def setUp(self):
+        self.consumer = _consumer()
+        self.exercise = _exercise(1)
+
+    def _run_command(self, *args):
+        out = StringIO()
+        call_command("backfill_badges", *args, stdout=out)
+        return out.getvalue()
+
+    def test_dry_run_writes_nothing_and_apply_is_idempotent_and_silent(self):
+        badge = _badge(Constants.BADGE_RULE_EXERCISE_RUNS, 1)
+        _badge(
+            Constants.BADGE_RULE_EXERCISE_RUNS,
+            1,
+            status=Constants.BADGE_STATUS_DRAFT,
+            order=2,
+            title="Draft",
+        )
+        _run(self.consumer, self.exercise)
+        already = _consumer()
+        _run(already, self.exercise)
+        evaluate_badges(already, Constants.BADGE_RULE_EXERCISE_RUNS)
+        live = BadgeAward.objects.get(consumer=already)
+        self.assertIsNone(live.seen_at)
+
+        dry = self._run_command()
+        self.assertIn("candidates 1", dry)
+        self.assertIn("awarded 0", dry)
+        self.assertNotIn(self.consumer.user.email, dry)
+        self.assertNotIn(str(self.consumer.pk), dry)
+        self.assertFalse(BadgeAward.objects.filter(consumer=self.consumer).exists())
+
+        applied = self._run_command("--apply")
+        award = BadgeAward.objects.get(consumer=self.consumer, badge=badge)
+        self.assertEqual(award.seen_at, award.awarded_at)
+        self.assertIsNone(BadgeAward.objects.get(consumer=already).seen_at)
+        self.assertEqual(BadgeAward.objects.count(), 2)
+        self.assertIn("candidates 1", applied)
+        self.assertIn("awarded 1", applied)
+        self.assertNotIn(self.consumer.user.email, applied)
+
+        second = self._run_command("--apply")
+        self.assertIn("candidates 0", second)
+        self.assertIn("awarded 0", second)
+        self.assertEqual(BadgeAward.objects.count(), 2)
+        award.refresh_from_db()
+        self.assertEqual(award.seen_at, award.awarded_at)
+
+
+class BadgeApiTests(BaseTest):
+    def endpoint(self):
+        return "badges"
+
+    def _post_badge(self, data, token=None):
+        return ApiTestCase._post(
+            "/badges",
+            data,
+            access_token=token or self.admin_one_access_token,
+        )
+
+    def _body(self, **overrides):
+        data = {
+            "title": "First finish",
+            "description": "",
+            "rule": Constants.BADGE_RULE_EXERCISE_RUNS,
+            "threshold": 1,
+        }
+        data.update(overrides)
+        return data
+
+    def test_writes_are_admin_only_and_use_the_exercises_permission(self):
+        denied = self._post_badge(self._body(), token=self.consumer_one_access_token)
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN, denied.json)
+
+        invalid_rule = self._post_badge(self._body(rule="steps"))
+        self.assertEqual(invalid_rule.status_code, status.HTTP_400_BAD_REQUEST, invalid_rule.json)
+        self.assertIn("rule", invalid_rule.json)
+
+        invalid_threshold = self._post_badge(self._body(threshold=0))
+        self.assertEqual(invalid_threshold.status_code, status.HTTP_400_BAD_REQUEST, invalid_threshold.json)
+        self.assertIn("threshold", invalid_threshold.json)
+
+        created = self._post_badge(self._body(description="Shown on the shelf"))
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.json)
+        self.assertTrue(created.json["id"].startswith("bdg_"))
+        self.assertEqual(created.json["status"], Constants.BADGE_STATUS_DRAFT)
+        self.assertEqual(created.json["description"], "Shown on the shelf")
+
+        role = Role.objects.create(name="Badge viewer")
+        Permissions.objects.create(role=role, exercises=["view"])
+        limited = Auth.create_admin(email="badge-viewer@example.com")
+        limited.role = role
+        limited.save()
+        token = Auth.get_access_token(limited.user)
+        listed = ApiTestCase._get(
+            "/badges",
+            query_params_dict={"paginated": "false"},
+            access_token=token,
+        )
+        self.assertEqual(listed.status_code, status.HTTP_200_OK, listed.json)
+        blocked = self._post_badge(self._body(title="Nope"), token=token)
+        self.assertEqual(blocked.status_code, status.HTTP_403_FORBIDDEN, blocked.json)
+
+        patched = ApiTestCase._patch(
+            f"/badges/{created.json['id']}",
+            {"status": Constants.BADGE_STATUS_PUBLISHED},
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(patched.status_code, status.HTTP_200_OK, patched.json)
+        self.assertEqual(patched.json["status"], Constants.BADGE_STATUS_PUBLISHED)
+
+        consumer_detail = ApiTestCase._get(
+            f"/badges/{created.json['id']}",
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(consumer_detail.status_code, status.HTTP_200_OK, consumer_detail.json)
+        self.assertNotIn("status", consumer_detail.json)
+
+        draft = self._post_badge(self._body(title="Still drafting"))
+        consumer_list = ApiTestCase._get(
+            "/badges",
+            query_params_dict={"paginated": "false"},
+            access_token=self.consumer_one_access_token,
+        )
+        titles = [row["title"] for row in consumer_list.json]
+        self.assertIn("First finish", titles)
+        self.assertNotIn("Still drafting", titles)
+        hidden = ApiTestCase._get(
+            f"/badges/{draft.json['id']}",
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(hidden.status_code, status.HTTP_404_NOT_FOUND)
+
+        consumer_delete = ApiTestCase._delete(
+            f"/badges/{draft.json['id']}",
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(consumer_delete.status_code, status.HTTP_403_FORBIDDEN)
+        removed = ApiTestCase._delete(
+            f"/badges/{draft.json['id']}",
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(removed.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Badge.objects.filter(id=draft.json["id"]).exists())
+
+    def test_progress_and_seen_are_the_signed_in_consumer_only(self):
+        image = Image.objects.create(
+            created_by=self.admin_one.user,
+            original="https://cdn.example/badge.png",
+            name="badge.png",
+            width=8,
+            height=8,
+            uploaded=True,
+        )
+        badge = _badge(
+            Constants.BADGE_RULE_EXERCISE_RUNS,
+            2,
+            title="Two finishes",
+            image=image,
+        )
+        exercise = _exercise(1)
+        _run(self.consumer_one, exercise)
+        _run(self.consumer_one, exercise)
+        _run(self.consumer_one, exercise)
+        evaluate_badges(self.consumer_one, Constants.BADGE_RULE_EXERCISE_RUNS)
+
+        admin = ApiTestCase._get("/progress/badges", access_token=self.admin_one_access_token)
+        self.assertEqual(admin.status_code, status.HTTP_403_FORBIDDEN)
+
+        own = ApiTestCase._get(
+            "/progress/badges",
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(own.status_code, status.HTTP_200_OK, own.json)
+        self.assertEqual(len(own.json), 1)
+        row = own.json[0]
+        self.assertEqual(row["id"], badge.id)
+        self.assertEqual(row["image"], ImageListSerializer().get_original(image))
+        self.assertTrue(row["earned"])
+        self.assertFalse(row["seen"])
+        self.assertIsNotNone(row["awardedAt"])
+        self.assertEqual(row["progress"], {"current": 2, "target": 2})
+
+        other = Auth.create_consumer()
+        other_token = Auth.get_access_token(other.user)
+        theirs = ApiTestCase._get("/progress/badges", access_token=other_token)
+        self.assertFalse(theirs.json[0]["earned"])
+        self.assertIsNone(theirs.json[0]["awardedAt"])
+        self.assertEqual(theirs.json[0]["progress"]["current"], 0)
+
+        sneaky = ApiTestCase._post(
+            "/progress/badges/seen",
+            {"ids": [badge.id]},
+            access_token=other_token,
+        )
+        self.assertEqual(sneaky.status_code, status.HTTP_200_OK, sneaky.json)
+        self.assertEqual(sneaky.json["ids"], [])
+        self.assertIsNone(BadgeAward.objects.get(consumer=self.consumer_one).seen_at)
+
+        seen = ApiTestCase._post(
+            "/progress/badges/seen",
+            {"ids": [badge.id, "bdg_missing"]},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(seen.status_code, status.HTTP_200_OK, seen.json)
+        self.assertEqual(seen.json["ids"], [badge.id])
+        award = BadgeAward.objects.get(consumer=self.consumer_one)
+        first_seen = award.seen_at
+        self.assertIsNotNone(first_seen)
+        again = ApiTestCase._post(
+            "/progress/badges/seen",
+            {"ids": [badge.id]},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(again.json["ids"], [])
+        award.refresh_from_db()
+        self.assertEqual(award.seen_at, first_seen)
+
+        bad = ApiTestCase._post(
+            "/progress/badges/seen",
+            {"ids": "bdg_nope"},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(bad.status_code, status.HTTP_400_BAD_REQUEST, bad.json)
+
+    def test_finish_check_in_and_talk_through_award_and_survive_a_badge_crash(self):
+        _badge(Constants.BADGE_RULE_REFLECTED_RUNS, 1, title="Reflected", order=1)
+        _badge(Constants.BADGE_RULE_CHECK_INS, 1, title="Checked in", order=2)
+        exercise = _exercise(1)
+        exercise.status = Constants.EXERCISE_STATUS_PUBLISHED
+        exercise.save(update_fields=["status", "updated_at"])
+        run = _run(self.consumer_one, exercise)
+
+        finished = ApiTestCase._post(
+            f"/runs/{run.id}/reflection/finish",
+            {},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(finished.status_code, status.HTTP_200_OK, finished.json)
+        run.refresh_from_db()
+        self.assertIsNotNone(run.reflected_at)
+        self.assertEqual(
+            BadgeAward.objects.filter(
+                consumer=self.consumer_one,
+                badge__rule=Constants.BADGE_RULE_REFLECTED_RUNS,
+            ).count(),
+            1,
+        )
+
+        checked = ApiTestCase._post(
+            "/progress/check-ins",
+            {"anxiety": [1, 1, 1, 1, 1], "positive_emotion": [1, 1, 1, 1, 1]},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(checked.status_code, status.HTTP_201_CREATED, checked.json)
+        self.assertTrue(
+            BadgeAward.objects.filter(
+                consumer=self.consumer_one,
+                badge__rule=Constants.BADGE_RULE_CHECK_INS,
+            ).exists()
+        )
+
+        other = Auth.create_consumer()
+        token = Auth.get_access_token(other.user)
+        other_run = _run(other, exercise)
+        with patch("api.badge.services.evaluate_badges", side_effect=RuntimeError("badge boom")):
+            crashed_finish = ApiTestCase._post(
+                f"/runs/{other_run.id}/reflection/finish",
+                {},
+                access_token=token,
+            )
+            crashed_check = ApiTestCase._post(
+                "/progress/check-ins",
+                {"anxiety": [1, 1, 1, 1, 1], "positive_emotion": [1, 1, 1, 1, 1]},
+                access_token=token,
+            )
+            crashed_chat = ApiTestCase._post(
+                "/sessions",
+                {"runId": other_run.id},
+                access_token=token,
+            )
+        self.assertEqual(crashed_finish.status_code, status.HTTP_200_OK, crashed_finish.json)
+        self.assertEqual(crashed_check.status_code, status.HTTP_201_CREATED, crashed_check.json)
+        self.assertEqual(crashed_chat.status_code, status.HTTP_201_CREATED, crashed_chat.json)
+        other_run.refresh_from_db()
+        self.assertIsNotNone(other_run.reflected_at)
+        self.assertEqual(ScaleSubmission.objects.filter(consumer=other).count(), 2)
+        self.assertFalse(BadgeAward.objects.filter(consumer=other).exists())
+
+        second = _badge(
+            Constants.BADGE_RULE_REFLECTED_RUNS,
+            2,
+            title="Two reflections",
+            order=3,
+        )
+        talk = _run(self.consumer_one, exercise)
+        opened = ApiTestCase._post(
+            "/sessions",
+            {"runId": talk.id},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(opened.status_code, status.HTTP_201_CREATED, opened.json)
+        talk.refresh_from_db()
+        self.assertIsNotNone(talk.reflected_at)
+        self.assertTrue(
+            BadgeAward.objects.filter(consumer=self.consumer_one, badge=second).exists()
+        )

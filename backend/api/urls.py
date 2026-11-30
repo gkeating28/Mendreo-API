@@ -30,6 +30,7 @@ urlpatterns = [
     path('summaries', include('api.summary.urls')),
 
     path('exercises', include('api.exercise.urls')),
+    path('badges', include('api.badge.urls')),
     path('exercise-summaries', include('api.exercise_summary.urls')),
 
     path('tags', include('api.tag.urls')),

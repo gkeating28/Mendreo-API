@@ -165,6 +165,10 @@ class Session(SmartModel):
         from ..utils.session_close import close_session
 
         close_session(self, "completed")
+        from ..badge.services import schedule_badge_evaluation
+        from ..utils.Constants import BADGE_RULE_EXERCISE_RUNS
+
+        schedule_badge_evaluation(self.consumer_id, BADGE_RULE_EXERCISE_RUNS)
         return self
 
     @staticmethod
