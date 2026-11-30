@@ -30,6 +30,23 @@ class Badge(SmartModel):
     )
     order = models.PositiveIntegerField(default=0)
 
+    # Display only. Awarding does not read these.
+    # db_default keeps an insert that omits the column valid on the shared database.
+    category = EnumField(
+        options=Constants.BADGE_CATEGORIES,
+        default=Constants.BADGE_CATEGORY_PRACTICE,
+        db_default=Constants.BADGE_CATEGORY_PRACTICE,
+    )
+    icon = models.CharField(max_length=64, blank=True, default="", db_default="")
+    cta_label = models.CharField(max_length=64, blank=True, default="", db_default="")
+    cta_destination = EnumField(
+        options=Constants.BADGE_DESTINATIONS,
+        null=True,
+        blank=True,
+        default=None,
+        db_default=None,
+    )
+
     class Meta:
         ordering = ["order", "id"]
 

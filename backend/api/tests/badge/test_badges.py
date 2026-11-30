@@ -510,6 +510,111 @@ class BadgeApiTests(BaseTest):
         self.assertEqual(removed.status_code, status.HTTP_204_NO_CONTENT)
         self.assertFalse(Badge.objects.filter(id=draft.json["id"]).exists())
 
+    def test_display_fields_round_trip_and_cta_is_a_pair(self):
+        created = self._post_badge(
+            self._body(
+                category=Constants.BADGE_CATEGORY_GETTING_STARTED,
+                icon="heart",
+                cta_label="Turn on reminders",
+                cta_destination=Constants.BADGE_DESTINATION_SETTINGS_NOTIFICATIONS,
+                status=Constants.BADGE_STATUS_PUBLISHED,
+            )
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.json)
+        self.assertEqual(created.json["category"], Constants.BADGE_CATEGORY_GETTING_STARTED)
+        self.assertEqual(created.json["icon"], "heart")
+        self.assertEqual(created.json["cta_label"], "Turn on reminders")
+        self.assertEqual(
+            created.json["cta_destination"],
+            Constants.BADGE_DESTINATION_SETTINGS_NOTIFICATIONS,
+        )
+
+        listed = ApiTestCase._get(
+            "/badges",
+            query_params_dict={"paginated": "false"},
+            access_token=self.admin_one_access_token,
+        )
+        row = next(item for item in listed.json if item["id"] == created.json["id"])
+        self.assertEqual(row["category"], Constants.BADGE_CATEGORY_GETTING_STARTED)
+        self.assertEqual(row["icon"], "heart")
+
+        updated = ApiTestCase._patch(
+            f"/badges/{created.json['id']}",
+            {
+                "category": Constants.BADGE_CATEGORY_REFLECTION,
+                "icon": "bell",
+                "cta_label": "Open chat",
+                "cta_destination": Constants.BADGE_DESTINATION_CHAT,
+            },
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.json)
+        self.assertEqual(updated.json["category"], Constants.BADGE_CATEGORY_REFLECTION)
+        self.assertEqual(updated.json["icon"], "bell")
+        self.assertEqual(updated.json["cta_label"], "Open chat")
+        self.assertEqual(updated.json["cta_destination"], Constants.BADGE_DESTINATION_CHAT)
+
+        label_only = self._post_badge(self._body(title="Label only", cta_label="Go"))
+        self.assertEqual(label_only.status_code, status.HTTP_400_BAD_REQUEST, label_only.json)
+        self.assertIn("both", str(label_only.json["cta_label"]))
+
+        destination_only = self._post_badge(
+            self._body(title="Destination only", cta_destination=Constants.BADGE_DESTINATION_CHAT)
+        )
+        self.assertEqual(destination_only.status_code, status.HTTP_400_BAD_REQUEST, destination_only.json)
+        self.assertIn("both", str(destination_only.json["cta_destination"]))
+
+        cleared = ApiTestCase._patch(
+            f"/badges/{created.json['id']}",
+            {"cta_label": ""},
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(cleared.status_code, status.HTTP_400_BAD_REQUEST, cleared.json)
+        self.assertIn("both", str(cleared.json["cta_label"]))
+
+        bad_category = self._post_badge(self._body(title="Bad category", category="nope"))
+        self.assertEqual(bad_category.status_code, status.HTTP_400_BAD_REQUEST, bad_category.json)
+        self.assertIn("category", bad_category.json)
+
+        bad_destination = self._post_badge(
+            self._body(
+                title="Bad destination",
+                cta_label="Go",
+                cta_destination="not_a_place",
+            )
+        )
+        self.assertEqual(bad_destination.status_code, status.HTTP_400_BAD_REQUEST, bad_destination.json)
+        self.assertIn("cta_destination", bad_destination.json)
+
+        progress = ApiTestCase._get(
+            "/progress/badges",
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(progress.status_code, status.HTTP_200_OK, progress.json)
+        shown = next(item for item in progress.json if item["id"] == created.json["id"])
+        self.assertEqual(shown["category"], Constants.BADGE_CATEGORY_REFLECTION)
+        self.assertEqual(shown["icon"], "bell")
+        self.assertEqual(
+            shown["cta"],
+            {"label": "Open chat", "destination": Constants.BADGE_DESTINATION_CHAT},
+        )
+        self.assertFalse(shown["earned"])
+        for key in ("id", "title", "description", "image", "rule", "threshold", "awardedAt", "seen", "progress"):
+            self.assertIn(key, shown)
+
+        exercise = _exercise(1)
+        _run(self.consumer_one, exercise)
+        evaluate_badges(self.consumer_one, Constants.BADGE_RULE_EXERCISE_RUNS)
+        earned = ApiTestCase._get(
+            "/progress/badges",
+            access_token=self.consumer_one_access_token,
+        )
+        earned_row = next(item for item in earned.json if item["id"] == created.json["id"])
+        self.assertTrue(earned_row["earned"])
+        self.assertIsNone(earned_row["cta"])
+        self.assertEqual(earned_row["category"], Constants.BADGE_CATEGORY_REFLECTION)
+        self.assertEqual(earned_row["icon"], "bell")
+
     def test_progress_and_seen_are_the_signed_in_consumer_only(self):
         image = Image.objects.create(
             created_by=self.admin_one.user,

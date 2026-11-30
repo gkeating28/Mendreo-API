@@ -195,6 +195,17 @@ def badge_image_url(image) -> str | None:
     return ImageListSerializer().get_original(image)
 
 
+def _progress_cta(badge, earned: bool):
+    """Button for an unearned badge. Earned badges, and badges with no pair, omit it."""
+    if earned:
+        return None
+    label = (badge.cta_label or "").strip()
+    destination = badge.cta_destination or None
+    if not label or not destination:
+        return None
+    return {"label": label, "destination": destination}
+
+
 def progress_for(consumer) -> list[dict]:
     """Every published badge, in catalogue order, with this consumer's own progress."""
     badges = list(
@@ -216,6 +227,7 @@ def progress_for(consumer) -> list[dict]:
         current = counts[badge.rule]
         if target >= 0:
             current = min(current, target)
+        earned = award is not None
         payload.append(
             {
                 "id": badge.id,
@@ -224,10 +236,13 @@ def progress_for(consumer) -> list[dict]:
                 "image": badge_image_url(badge.image),
                 "rule": badge.rule,
                 "threshold": badge.threshold,
-                "earned": award is not None,
+                "earned": earned,
                 "awardedAt": award.awarded_at.isoformat() if award else None,
                 "seen": bool(award and award.seen_at),
                 "progress": {"current": current, "target": target},
+                "category": badge.category,
+                "icon": badge.icon or "",
+                "cta": _progress_cta(badge, earned),
             }
         )
     return payload
