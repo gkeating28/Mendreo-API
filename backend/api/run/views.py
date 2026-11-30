@@ -6,7 +6,12 @@ from ..session.models import Session
 from ..utils.Permissions import IsConsumerPermission
 from ..utils.Views import SmartAPIView
 from .models import SUMMARY_STEP_ID, ExerciseReflection
-from .services import completed_runs_queryset, serialize_run
+from .services import (
+    completed_runs_queryset,
+    mark_reflected,
+    mark_reflection_started,
+    serialize_run,
+)
 
 
 def _page_params(request):
@@ -42,6 +47,50 @@ class RunList(SmartAPIView):
                 "count": count,
                 "results": [serialize_run(session, include_transcript=False) for session in rows],
             },
+            status=status.HTTP_200_OK,
+        )
+
+
+def _owned_run(consumer, run_id):
+    return completed_runs_queryset(consumer, include_messages=True).filter(id=run_id).first()
+
+
+class RunReflectionStart(SmartAPIView):
+    """POST /runs/<id>/reflection/start. Stamp the open once."""
+
+    permission_classes = [IsConsumerPermission]
+
+    def has_permission(self, request, method):
+        return method == "POST"
+
+    def post(self, request, id):
+        consumer = self.get_consumer_from_request()
+        session = _owned_run(consumer, id)
+        if not session:
+            return Response({"detail": "Run not found."}, status=status.HTTP_404_NOT_FOUND)
+        mark_reflection_started(session)
+        return Response(
+            serialize_run(session, include_transcript=True),
+            status=status.HTTP_200_OK,
+        )
+
+
+class RunReflectionFinish(SmartAPIView):
+    """POST /runs/<id>/reflection/finish. Stamp the close once."""
+
+    permission_classes = [IsConsumerPermission]
+
+    def has_permission(self, request, method):
+        return method == "POST"
+
+    def post(self, request, id):
+        consumer = self.get_consumer_from_request()
+        session = _owned_run(consumer, id)
+        if not session:
+            return Response({"detail": "Run not found."}, status=status.HTTP_404_NOT_FOUND)
+        mark_reflected(session)
+        return Response(
+            serialize_run(session, include_transcript=True),
             status=status.HTTP_200_OK,
         )
 
