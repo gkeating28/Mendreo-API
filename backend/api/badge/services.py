@@ -8,7 +8,10 @@ succeeds.
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.utils import IntegrityError
 from django.utils import timezone
@@ -25,13 +28,7 @@ logger = logging.getLogger(__name__)
 
 def count_exercise_runs(consumer) -> int:
     """Completed exercise runs. Abandoned and authoring-test sessions are out."""
-    return Session.objects.filter(
-        consumer=consumer,
-        exercise__isnull=False,
-        completed=True,
-        abandoned=False,
-        authoring_test=False,
-    ).count()
+    return _exercise_runs(consumer).count()
 
 
 def count_chat_sessions(consumer) -> int:
@@ -81,22 +78,161 @@ def count_check_ins(consumer) -> int:
 
 def count_reflected_runs(consumer) -> int:
     """Completed exercise runs whose reflection was finished."""
+    return _reflected_runs(consumer).count()
+
+
+def _exercise_runs(consumer):
     return Session.objects.filter(
         consumer=consumer,
         exercise__isnull=False,
         completed=True,
         abandoned=False,
         authoring_test=False,
-        reflected_at__isnull=False,
-    ).count()
+    )
 
+
+def _reflected_runs(consumer):
+    return _exercise_runs(consumer).filter(reflected_at__isnull=False)
+
+
+def _consumer_zone(consumer):
+    """IANA zone from UserSettings, or UTC when the consumer has none.
+
+    Consumer itself does not store a timezone. UserSettings.timezone does,
+    and its default is UTC. A missing row or an unknown name also falls back
+    to UTC.
+    """
+    name = ""
+    try:
+        name = (consumer.user.settings.timezone or "").strip()
+    except (AttributeError, ObjectDoesNotExist):
+        name = ""
+    if not name:
+        return ZoneInfo("UTC")
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("UTC")
+
+
+def _local_date(when, zone):
+    if when is None:
+        return None
+    if timezone.is_naive(when):
+        when = timezone.make_aware(when, ZoneInfo("UTC"))
+    return when.astimezone(zone).date()
+
+
+def _local_today(consumer):
+    return _local_date(timezone.now(), _consumer_zone(consumer))
+
+
+def _dates_from(consumer, timestamps) -> set:
+    zone = _consumer_zone(consumer)
+    return {day for day in (_local_date(when, zone) for when in timestamps) if day is not None}
+
+
+def _current_streak(days: set, today) -> int:
+    """Length of the run that includes today, or yesterday if today is empty."""
+    if today in days:
+        cursor = today
+    elif (today - timedelta(days=1)) in days:
+        cursor = today - timedelta(days=1)
+    else:
+        return 0
+    length = 0
+    while cursor in days:
+        length += 1
+        cursor -= timedelta(days=1)
+    return length
+
+
+def _longest_streak(days: set) -> int:
+    if not days:
+        return 0
+    ordered = sorted(days)
+    best = 1
+    run = 1
+    for earlier, later in zip(ordered, ordered[1:]):
+        gap = (later - earlier).days
+        if gap == 1:
+            run += 1
+            if run > best:
+                best = run
+        elif gap > 1:
+            run = 1
+    return best
+
+
+def _exercise_days(consumer) -> set:
+    return _dates_from(
+        consumer,
+        _exercise_runs(consumer).values_list("completed_at", flat=True),
+    )
+
+
+def _reflection_days(consumer) -> set:
+    return _dates_from(
+        consumer,
+        _reflected_runs(consumer).values_list("reflected_at", flat=True),
+    )
+
+
+def count_exercise_streak_days(consumer) -> int:
+    """Current exercise streak, ending today or yesterday. A gap makes this 0."""
+    return _current_streak(_exercise_days(consumer), _local_today(consumer))
+
+
+def longest_exercise_streak_days(consumer) -> int:
+    """Longest run of consecutive exercise days. Used by backfill."""
+    return _longest_streak(_exercise_days(consumer))
+
+
+def count_reflection_streak_days(consumer) -> int:
+    """Current reflection streak. A finished reflection is the same set as reflected_runs."""
+    return _current_streak(_reflection_days(consumer), _local_today(consumer))
+
+
+def longest_reflection_streak_days(consumer) -> int:
+    """Longest run of consecutive reflection days. Used by backfill."""
+    return _longest_streak(_reflection_days(consumer))
+
+
+def count_check_in_days(consumer) -> int:
+    """Distinct check-in dates. submitted_on is already that calendar day.
+
+    Two scales on the same submitted_on are one day. This is the same count
+    as count_check_ins. Mood entries and the pre-exercise check-in are not
+    included.
+    """
+    return count_check_ins(consumer)
+
+
+STREAK_RULES = {
+    Constants.BADGE_RULE_EXERCISE_STREAK_DAYS,
+    Constants.BADGE_RULE_REFLECTION_STREAK_DAYS,
+}
+
+DAY_PROGRESS_RULES = STREAK_RULES | {Constants.BADGE_RULE_CHECK_IN_DAYS}
 
 COUNTERS = {
     Constants.BADGE_RULE_EXERCISE_RUNS: count_exercise_runs,
     Constants.BADGE_RULE_CHAT_SESSIONS: count_chat_sessions,
     Constants.BADGE_RULE_CHECK_INS: count_check_ins,
     Constants.BADGE_RULE_REFLECTED_RUNS: count_reflected_runs,
+    Constants.BADGE_RULE_EXERCISE_STREAK_DAYS: count_exercise_streak_days,
+    Constants.BADGE_RULE_REFLECTION_STREAK_DAYS: count_reflection_streak_days,
+    Constants.BADGE_RULE_CHECK_IN_DAYS: count_check_in_days,
 }
+
+
+def count_for_backfill(consumer, rule: str) -> int:
+    """Live counts, except streak badges use the longest streak ever."""
+    if rule == Constants.BADGE_RULE_EXERCISE_STREAK_DAYS:
+        return longest_exercise_streak_days(consumer)
+    if rule == Constants.BADGE_RULE_REFLECTION_STREAK_DAYS:
+        return longest_reflection_streak_days(consumer)
+    return count_for_rule(consumer, rule)
 
 
 def count_for_rule(consumer, rule: str) -> int:
@@ -249,9 +385,11 @@ def progress_for(consumer) -> list[dict]:
                 counts[badge.rule] = count_for_rule(consumer, badge.rule)
             award = awards.get(badge.id)
             current = counts[badge.rule]
-            if target >= 0:
-                current = min(current, target)
             earned = award is not None
+            if earned and badge.rule in DAY_PROGRESS_RULES:
+                current = target
+            elif target >= 0:
+                current = min(current, target)
         payload.append(
             {
                 "id": badge.id,
@@ -313,7 +451,7 @@ def backfill_badges(*, apply: bool) -> tuple[int, int]:
         consumer = Consumer.objects.filter(pk=consumer_id).first()
         if consumer is None:
             continue
-        counts = {rule: count_for_rule(consumer, rule) for rule in rules}
+        counts = {rule: count_for_backfill(consumer, rule) for rule in rules}
         existing = set(
             BadgeAward.objects.filter(consumer=consumer, badge__in=badges).values_list(
                 "badge_id", flat=True
