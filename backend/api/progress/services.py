@@ -735,9 +735,10 @@ def submit_check_in(consumer, anxiety_answers, positive_emotion_answers) -> dict
         raise CheckInAlreadySubmitted() from exc
 
     from ..badge.services import schedule_badge_evaluation
-    from ..utils.Constants import BADGE_RULE_CHECK_INS
+    from ..utils.Constants import BADGE_RULE_CHECK_INS, BADGE_RULE_CHECK_IN_DAYS
 
     schedule_badge_evaluation(consumer, BADGE_RULE_CHECK_INS)
+    schedule_badge_evaluation(consumer, BADGE_RULE_CHECK_IN_DAYS)
 
     return {
         "submitted_on": today.isoformat(),

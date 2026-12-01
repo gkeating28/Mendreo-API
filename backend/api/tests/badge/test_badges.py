@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime, timedelta, timezone as dt_timezone
 from io import StringIO
 from unittest.mock import patch
 
@@ -11,10 +11,15 @@ from rest_framework import status
 from api.badge.models import Badge, BadgeAward, BadgeGroup
 from api.badge.services import (
     count_chat_sessions,
+    count_check_in_days,
     count_check_ins,
     count_exercise_runs,
+    count_exercise_streak_days,
     count_reflected_runs,
+    count_reflection_streak_days,
     evaluate_badges,
+    longest_exercise_streak_days,
+    longest_reflection_streak_days,
     progress_for,
 )
 from api.image.models import Image
@@ -27,6 +32,7 @@ from api.progress.models import ScaleSubmission
 from api.progress.services import submit_check_in
 from api.role.models import Role
 from api.session.models import Session
+from api.user.models import UserSettings
 from api.utils import Constants
 from api.utils.session_close import close_session
 
@@ -184,6 +190,142 @@ class BadgeCountTests(TestCase):
         )
 
         self.assertEqual(count_reflected_runs(self.consumer), 1)
+
+
+class BadgeDayRuleTests(TestCase):
+    def setUp(self):
+        self.consumer = _consumer()
+        self.exercise = _exercise(1)
+        self.now = timezone.now()
+
+    def _days_ago(self, days, hours=0):
+        return self.now - timedelta(days=days, hours=hours)
+
+    def test_exercise_streak_counts_each_day_once_and_a_gap_resets_it(self):
+        _run(self.consumer, self.exercise, completed_at=self.now)
+        _run(self.consumer, self.exercise, completed_at=self.now - timedelta(hours=3))
+        _run(self.consumer, self.exercise, completed_at=self._days_ago(1))
+        self.assertEqual(count_exercise_streak_days(self.consumer), 2)
+        self.assertEqual(longest_exercise_streak_days(self.consumer), 2)
+
+        for days_ago in (6, 5, 4):
+            _run(self.consumer, self.exercise, completed_at=self._days_ago(days_ago))
+        self.assertEqual(count_exercise_streak_days(self.consumer), 2)
+        self.assertEqual(longest_exercise_streak_days(self.consumer), 3)
+
+        only_old = _consumer()
+        _run(only_old, self.exercise, completed_at=self._days_ago(3))
+        _run(only_old, self.exercise, completed_at=self._days_ago(2))
+        self.assertEqual(count_exercise_streak_days(only_old), 0)
+        self.assertEqual(longest_exercise_streak_days(only_old), 2)
+
+    def test_a_streak_that_ended_yesterday_still_counts(self):
+        _run(self.consumer, self.exercise, completed_at=self._days_ago(1))
+        _run(self.consumer, self.exercise, completed_at=self._days_ago(2))
+        self.assertEqual(count_exercise_streak_days(self.consumer), 2)
+
+    def test_reflection_streak_uses_finished_reflections(self):
+        _run(self.consumer, self.exercise, reflected_at=self.now, completed_at=self._days_ago(3))
+        _run(self.consumer, self.exercise, reflected_at=self._days_ago(1))
+        _run(self.consumer, self.exercise, reflected_at=None, completed_at=self.now)
+        _run(self.consumer, self.exercise, reflected_at=self.now, abandoned=True)
+        _run(self.consumer, self.exercise, reflected_at=self.now, authoring_test=True)
+        self.assertEqual(count_reflection_streak_days(self.consumer), 2)
+        self.assertEqual(longest_reflection_streak_days(self.consumer), 2)
+
+    def test_check_in_days_count_a_calendar_day_once(self):
+        ScaleSubmission.objects.create(
+            consumer=self.consumer,
+            scale_type=Constants.SCALE_TYPE_ANXIETY,
+            total_score=4,
+            submitted_on=date(2026, 11, 1),
+        )
+        ScaleSubmission.objects.create(
+            consumer=self.consumer,
+            scale_type=Constants.SCALE_TYPE_POSITIVE_EMOTION,
+            total_score=6,
+            submitted_on=date(2026, 11, 1),
+        )
+        ScaleSubmission.objects.create(
+            consumer=self.consumer,
+            scale_type=Constants.SCALE_TYPE_ANXIETY,
+            total_score=2,
+            submitted_on=date(2026, 11, 3),
+        )
+        self.assertEqual(count_check_in_days(self.consumer), 2)
+
+    def test_streak_days_follow_the_user_settings_timezone(self):
+        UserSettings.objects.create(user=self.consumer.user, timezone="Pacific/Auckland")
+        # 14:00 UTC on 1 Jan is 2 Jan in Auckland. 10:00 UTC is still 1 Jan there.
+        _run(
+            self.consumer,
+            self.exercise,
+            completed_at=datetime(2026, 1, 1, 14, 0, tzinfo=dt_timezone.utc),
+        )
+        _run(
+            self.consumer,
+            self.exercise,
+            completed_at=datetime(2026, 1, 1, 10, 0, tzinfo=dt_timezone.utc),
+        )
+        self.assertEqual(longest_exercise_streak_days(self.consumer), 2)
+
+        other = _consumer()
+        _run(
+            other,
+            self.exercise,
+            completed_at=datetime(2026, 1, 1, 14, 0, tzinfo=dt_timezone.utc),
+        )
+        _run(
+            other,
+            self.exercise,
+            completed_at=datetime(2026, 1, 1, 10, 0, tzinfo=dt_timezone.utc),
+        )
+        self.assertEqual(longest_exercise_streak_days(other), 1)
+
+    def test_an_award_stays_after_the_streak_breaks(self):
+        badge = _badge(Constants.BADGE_RULE_EXERCISE_STREAK_DAYS, 2, title="Two days")
+        first = _run(self.consumer, self.exercise, completed_at=self.now)
+        second = _run(self.consumer, self.exercise, completed_at=self._days_ago(1))
+        self.assertEqual(
+            evaluate_badges(self.consumer, Constants.BADGE_RULE_EXERCISE_STREAK_DAYS),
+            1,
+        )
+
+        first.completed_at = self._days_ago(10)
+        second.completed_at = self._days_ago(9)
+        first.save(update_fields=["completed_at", "updated_at"])
+        second.save(update_fields=["completed_at", "updated_at"])
+        self.assertEqual(count_exercise_streak_days(self.consumer), 0)
+        self.assertEqual(
+            evaluate_badges(self.consumer, Constants.BADGE_RULE_EXERCISE_STREAK_DAYS),
+            0,
+        )
+        self.assertEqual(BadgeAward.objects.filter(badge=badge).count(), 1)
+
+        row = progress_for(self.consumer)[0]
+        self.assertTrue(row["earned"])
+        self.assertEqual(row["progress"], {"current": 2, "target": 2})
+
+    def test_progress_uses_the_current_streak_until_the_badge_is_earned(self):
+        _badge(Constants.BADGE_RULE_EXERCISE_STREAK_DAYS, 2, title="Two days")
+        _run(self.consumer, self.exercise, completed_at=self.now)
+        _run(self.consumer, self.exercise, completed_at=self._days_ago(1))
+        _run(self.consumer, self.exercise, completed_at=self._days_ago(2))
+        row = progress_for(self.consumer)[0]
+        self.assertFalse(row["earned"])
+        self.assertEqual(row["progress"], {"current": 2, "target": 2})
+
+        _badge(Constants.BADGE_RULE_CHECK_IN_DAYS, 3, title="Three check-ins", order=2)
+        for day in (1, 3, 8):
+            ScaleSubmission.objects.create(
+                consumer=self.consumer,
+                scale_type=Constants.SCALE_TYPE_ANXIETY,
+                total_score=1,
+                submitted_on=date(2026, 10, day),
+            )
+        check_in = progress_for(self.consumer)[1]
+        self.assertEqual(check_in["progress"], {"current": 3, "target": 3})
+        self.assertFalse(check_in["earned"])
 
 
 class BadgeAwardTests(TestCase):
@@ -404,6 +546,29 @@ class BadgeHookTests(TestCase):
         self.assertEqual(ScaleSubmission.objects.filter(consumer=other).count(), 2)
         self.assertFalse(BadgeAward.objects.filter(consumer=other).exists())
 
+    def test_mark_completed_awards_an_exercise_streak(self):
+        _badge(Constants.BADGE_RULE_EXERCISE_STREAK_DAYS, 1)
+        session = Session.objects.create(
+            consumer=self.consumer,
+            exercise=self.exercise,
+            completed=False,
+        )
+        with _quiet_close(), self.captureOnCommitCallbacks(execute=True):
+            session.mark_completed()
+        self.assertEqual(
+            BadgeAward.objects.filter(badge__rule=Constants.BADGE_RULE_EXERCISE_STREAK_DAYS).count(),
+            1,
+        )
+
+    def test_submit_check_in_awards_check_in_days(self):
+        _badge(Constants.BADGE_RULE_CHECK_IN_DAYS, 1)
+        with self.captureOnCommitCallbacks(execute=True):
+            submit_check_in(self.consumer, [1, 1, 1, 1, 1], [1, 0, 1, 0, 1])
+        self.assertEqual(
+            BadgeAward.objects.filter(badge__rule=Constants.BADGE_RULE_CHECK_IN_DAYS).count(),
+            1,
+        )
+
 
 class BadgeBackfillTests(TestCase):
     def setUp(self):
@@ -478,6 +643,29 @@ class BadgeBackfillTests(TestCase):
         self.assertIn("awarded 0", applied)
         self.assertFalse(BadgeAward.objects.filter(badge=soon).exists())
         self.assertEqual(BadgeAward.objects.count(), 0)
+
+    def test_backfill_uses_the_longest_streak(self):
+        badge = _badge(Constants.BADGE_RULE_EXERCISE_STREAK_DAYS, 3, title="Three days")
+        now = timezone.now()
+        for days_ago in (8, 7, 6):
+            _run(self.consumer, self.exercise, completed_at=now - timedelta(days=days_ago))
+        _run(self.consumer, self.exercise, completed_at=now)
+        self.assertEqual(count_exercise_streak_days(self.consumer), 1)
+        self.assertEqual(longest_exercise_streak_days(self.consumer), 3)
+
+        dry = self._run_command()
+        self.assertIn("candidates 1", dry)
+        self.assertIn("awarded 0", dry)
+        self.assertFalse(BadgeAward.objects.filter(badge=badge).exists())
+
+        applied = self._run_command("--apply")
+        self.assertIn("candidates 1", applied)
+        self.assertIn("awarded 1", applied)
+        self.assertEqual(BadgeAward.objects.filter(badge=badge).count(), 1)
+
+        second = self._run_command("--apply")
+        self.assertIn("candidates 0", second)
+        self.assertIn("awarded 0", second)
 
 
 class BadgeApiTests(BaseTest):
@@ -958,6 +1146,39 @@ class BadgeApiTests(BaseTest):
             access_token=self.consumer_one_access_token,
         )
         self.assertEqual(bad.status_code, status.HTTP_400_BAD_REQUEST, bad.json)
+
+    def test_day_rules_are_accepted_and_reflection_finish_awards_a_streak(self):
+        created = self._post_badge(self._body(rule=Constants.BADGE_RULE_REFLECTION_STREAK_DAYS, threshold=1))
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.json)
+        self.assertEqual(created.json["rule"], Constants.BADGE_RULE_REFLECTION_STREAK_DAYS)
+
+        unknown = self._post_badge(self._body(title="Unknown rule", rule="calendar_days"))
+        self.assertEqual(unknown.status_code, status.HTTP_400_BAD_REQUEST, unknown.json)
+        self.assertIn("rule", unknown.json)
+
+        exercise = _exercise(1)
+        exercise.status = Constants.EXERCISE_STATUS_PUBLISHED
+        exercise.save(update_fields=["status", "updated_at"])
+        run = _run(self.consumer_one, exercise)
+        published = ApiTestCase._patch(
+            f"/badges/{created.json['id']}",
+            {"status": Constants.BADGE_STATUS_PUBLISHED},
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(published.status_code, status.HTTP_200_OK, published.json)
+        finished = ApiTestCase._post(
+            f"/runs/{run.id}/reflection/finish",
+            {},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(finished.status_code, status.HTTP_200_OK, finished.json)
+        self.assertEqual(
+            BadgeAward.objects.filter(
+                consumer=self.consumer_one,
+                badge__rule=Constants.BADGE_RULE_REFLECTION_STREAK_DAYS,
+            ).count(),
+            1,
+        )
 
     def test_finish_check_in_and_talk_through_award_and_survive_a_badge_crash(self):
         _badge(Constants.BADGE_RULE_REFLECTED_RUNS, 1, title="Reflected", order=1)
