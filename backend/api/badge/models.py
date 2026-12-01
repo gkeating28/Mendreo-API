@@ -73,6 +73,14 @@ class Badge(SmartModel):
         default=None,
         db_default=None,
     )
+    # Which client event a milestone badge waits for. Empty for every other rule.
+    milestone_key = EnumField(
+        options=Constants.BADGE_MILESTONES,
+        null=True,
+        blank=True,
+        default=None,
+        db_default=None,
+    )
 
     class Meta:
         ordering = ["order", "id"]
@@ -113,3 +121,28 @@ class BadgeAward(SmartModel):
 
     def __str__(self):
         return "BadgeAward: {}".format(self.id)
+
+
+class ConsumerMilestone(SmartModel):
+    """One client event the signed-in consumer has reported. There is no history before this row."""
+
+    id = CharIDField(primary_key=True, prefix="cms_")
+
+    consumer = models.ForeignKey(
+        Consumer,
+        related_name="milestones",
+        on_delete=models.CASCADE,
+    )
+    key = EnumField(options=Constants.BADGE_MILESTONES)
+    achieved_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["consumer", "key"],
+                name="uniq_consumer_milestone_consumer_key",
+            ),
+        ]
+
+    def __str__(self):
+        return "ConsumerMilestone: {}".format(self.id)
