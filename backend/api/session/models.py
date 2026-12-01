@@ -108,7 +108,7 @@ class Session(SmartModel):
     )
 
     # Exercise run opened from an accepted offer in a general chat.
-    # Null for library starts, resumes, and restarts.
+    # Null for a library start. Resuming a run does not fill it in.
     suggested_by_session = models.ForeignKey(
         "self",
         related_name="suggested_runs",
@@ -209,9 +209,6 @@ class Session(SmartModel):
             ).exclude(close_reason=Constants.CLOSE_REASON_HIGH_RISK)
             if force_new:
                 paused.update(abandoned=True)
-                # Restarting abandons the paused run and opens a fresh one.
-                # That fresh run is not a suggestion start.
-                suggested_by_session = None
             else:
                 existing = paused.order_by("-updated_at", "-created_at").first()
                 if existing:

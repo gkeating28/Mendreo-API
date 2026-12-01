@@ -916,6 +916,28 @@ class BadgeMilestoneTests(TestCase):
         self.assertEqual(after[coming.id]["progress"], {"current": 0, "target": 1})
 
 
+class BadgeGroupSeedTests(TestCase):
+    def test_seed_groups_fills_an_empty_table(self):
+        import importlib
+
+        from django.apps import apps
+
+        Badge.all_objects.all().hard_delete()
+        BadgeGroup.all_objects.all().hard_delete()
+        migration = importlib.import_module("api.migrations.0097_badge_groups")
+        migration.seed_groups(apps, None)
+        seeded = list(BadgeGroup.objects.order_by("order", "id").values_list("title", "order"))
+        self.assertEqual(
+            seeded,
+            [
+                ("Getting started", 1),
+                ("Practice", 2),
+                ("Reflection", 3),
+                ("Chatting with Toni", 4),
+            ],
+        )
+
+
 class BadgeApiTests(BaseTest):
     def setUp(self):
         super().setUp()
@@ -1188,28 +1210,6 @@ class BadgeApiTests(BaseTest):
         self.assertIn("rule", str(flipped.json["rule"]).lower())
 
     def test_badge_groups(self):
-        seeded = list(
-            BadgeGroup.objects.filter(
-                title__in=[
-                    "Getting started",
-                    "Practice",
-                    "Reflection",
-                    "Chatting with Toni",
-                ]
-            )
-            .order_by("order", "id")
-            .values_list("title", "order")
-        )
-        self.assertEqual(
-            seeded,
-            [
-                ("Getting started", 1),
-                ("Practice", 2),
-                ("Reflection", 3),
-                ("Chatting with Toni", 4),
-            ],
-        )
-
         denied = ApiTestCase._post(
             "/badge-groups",
             {"title": "Sleep", "order": 5},

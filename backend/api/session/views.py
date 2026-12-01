@@ -237,8 +237,10 @@ class Start(SmartAPIView):
         consumer = self.get_consumer_from_request()
         force_new = bool(QueryParams.get_bool(request, "restart", False))
         # A bad or unmatched suggestion id never blocks the start.
+        # Restart creates a new run, so it can record the suggestion too.
+        # get_or_create ignores it when it resumes a run already in progress.
         suggestion = None
-        if exercise is not None and not force_new:
+        if exercise is not None:
             suggestion = _accepted_suggestion_session(
                 consumer,
                 QueryParams.get_str(request, "suggestion_session_id"),
