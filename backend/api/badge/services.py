@@ -218,8 +218,8 @@ def count_distinct_exercises(consumer) -> int:
 def count_suggested_exercise_runs(consumer) -> int:
     """Completed runs opened from an accepted Toni suggestion.
 
-    The link is suggested_by_session. Library starts, resumes, and restarts
-    leave it empty. The filter is completed_runs_queryset.
+    The link is suggested_by_session. A library start leaves it empty, and
+    resuming a run does not add it. The filter is completed_runs_queryset.
     """
     from ..run.services import completed_runs_queryset
 
