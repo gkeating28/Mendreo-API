@@ -3,13 +3,17 @@ from __future__ import unicode_literals
 from rest_framework import status
 from rest_framework.response import Response
 
-from .models import Badge
+from .models import Badge, BadgeGroup
 from .serializers import (
     BadgeAdminDetailSerializer,
     BadgeAdminListSerializer,
     BadgeCreateSerializer,
     BadgeDetailSerializer,
     BadgeEditSerializer,
+    BadgeGroupCreateSerializer,
+    BadgeGroupDetailSerializer,
+    BadgeGroupEditSerializer,
+    BadgeGroupListSerializer,
     BadgeListSerializer,
 )
 from .services import mark_badges_seen, progress_for
@@ -67,6 +71,50 @@ class Detail(SmartDetailAPIView):
         if method == "GET":
             return True
         return self.is_admin_request()
+
+
+class GroupListCreate(SmartPaginationAPIView):
+    model = BadgeGroup
+    list_serializer = BadgeGroupListSerializer
+    detail_serializer = BadgeGroupDetailSerializer
+    create_serializer = BadgeGroupCreateSerializer
+
+    permission_classes = [IsAdminPermission | IsConsumerPermission]
+    role_permission = True
+    allow_disable_pagination = True
+
+    def add_filters(self, query, request):
+        self.paginator.ordering = ["order", "id"]
+        return query.order_by("order", "id")
+
+    def has_permission(self, request, method):
+        if method == "GET":
+            return True
+        return self.is_admin_request()
+
+
+class GroupDetail(SmartDetailAPIView):
+    permission_classes = [IsAdminPermission | IsConsumerPermission]
+    role_permission = True
+
+    model = BadgeGroup
+    edit_serializer = BadgeGroupEditSerializer
+    detail_serializer = BadgeGroupDetailSerializer
+
+    deletable = True
+
+    def has_permission(self, request, method):
+        if method == "GET":
+            return True
+        return self.is_admin_request()
+
+    def handle_delete(self, instance):
+        if instance.badges.exists():
+            return Response(
+                {"detail": "This group still has badges. Move or delete those badges first."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return instance.delete()
 
 
 class ProgressBadges(SmartAPIView):

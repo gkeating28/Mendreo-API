@@ -8,6 +8,25 @@ from ..utils.Fields import CharIDField, EnumField
 from ..utils.Models import SmartModel
 
 
+class BadgeGroup(SmartModel):
+    """A shelf the Progress tab uses to cluster badges. Managed by admins."""
+
+    id = CharIDField(primary_key=True, prefix="bgrp_")
+
+    title = models.CharField(max_length=255)
+    order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["order", "id"]
+
+    def __str__(self):
+        return "BadgeGroup: {}".format(self.id)
+
+    def get_permission_key(self):
+        """Role checks pass the view in as this argument. Reuse exercises for now."""
+        return "exercises"
+
+
 class Badge(SmartModel):
     """A catalogue award. Progress is counted from live rows, never stored here."""
 
@@ -22,7 +41,16 @@ class Badge(SmartModel):
         blank=True,
         on_delete=models.SET_NULL,
     )
-    rule = EnumField(options=Constants.BADGE_RULES)
+    # Empty when the badge is shown before its rule exists.
+    # db_default keeps an insert that omits the column valid on the shared database.
+    rule = EnumField(
+        options=Constants.BADGE_RULES,
+        null=True,
+        blank=True,
+        default=None,
+        db_default=None,
+    )
+    earnable = models.BooleanField(default=True, db_default=True)
     threshold = models.PositiveIntegerField(validators=[MinValueValidator(1)])
     status = EnumField(
         options=Constants.BADGE_STATUSES,
@@ -31,11 +59,10 @@ class Badge(SmartModel):
     order = models.PositiveIntegerField(default=0)
 
     # Display only. Awarding does not read these.
-    # db_default keeps an insert that omits the column valid on the shared database.
-    category = EnumField(
-        options=Constants.BADGE_CATEGORIES,
-        default=Constants.BADGE_CATEGORY_PRACTICE,
-        db_default=Constants.BADGE_CATEGORY_PRACTICE,
+    group = models.ForeignKey(
+        BadgeGroup,
+        related_name="badges",
+        on_delete=models.PROTECT,
     )
     icon = models.CharField(max_length=64, blank=True, default="", db_default="")
     cta_label = models.CharField(max_length=64, blank=True, default="", db_default="")

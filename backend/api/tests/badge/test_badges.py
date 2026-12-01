@@ -8,7 +8,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework import status
 
-from api.badge.models import Badge, BadgeAward
+from api.badge.models import Badge, BadgeAward, BadgeGroup
 from api.badge.services import (
     count_chat_sessions,
     count_check_ins,
@@ -36,7 +36,14 @@ from ..utils.manager import Auth
 from ..utils.test_session_progress import _consumer, _exercise
 
 
-def _badge(rule, threshold=1, *, status=None, order=1, title="Badge", image=None):
+def _practice_group():
+    group = BadgeGroup.objects.filter(title="Practice").order_by("order", "id").first()
+    if group is None:
+        group = BadgeGroup.objects.create(title="Practice", order=2)
+    return group
+
+
+def _badge(rule, threshold=1, *, status=None, order=1, title="Badge", image=None, group=None):
     return Badge.objects.create(
         title=title,
         description="",
@@ -45,6 +52,7 @@ def _badge(rule, threshold=1, *, status=None, order=1, title="Badge", image=None
         status=status or Constants.BADGE_STATUS_PUBLISHED,
         order=order,
         image=image,
+        group=group or _practice_group(),
     )
 
 
@@ -258,6 +266,39 @@ class BadgeAwardTests(TestCase):
         self.assertIsNone(other_rows[0]["awardedAt"])
         self.assertEqual(other_rows[0]["progress"]["current"], 0)
 
+    def test_not_earnable_badge_is_skipped_even_when_the_count_is_met(self):
+        soon = _badge(Constants.BADGE_RULE_EXERCISE_RUNS, 1, title="Soon", order=1)
+        soon.earnable = False
+        soon.cta_label = "Go practice"
+        soon.cta_destination = Constants.BADGE_DESTINATION_PRACTICE
+        soon.save()
+        Badge.objects.create(
+            title="No rule",
+            description="",
+            rule=None,
+            threshold=1,
+            earnable=False,
+            status=Constants.BADGE_STATUS_PUBLISHED,
+            order=2,
+            group=_practice_group(),
+        )
+        ready = _badge(Constants.BADGE_RULE_EXERCISE_RUNS, 1, title="Ready", order=3)
+        _run(self.consumer, self.exercise)
+
+        self.assertEqual(evaluate_badges(self.consumer, Constants.BADGE_RULE_EXERCISE_RUNS), 1)
+        self.assertFalse(BadgeAward.objects.filter(badge=soon).exists())
+        self.assertEqual(BadgeAward.objects.filter(consumer=self.consumer).count(), 1)
+        self.assertEqual(BadgeAward.objects.get(consumer=self.consumer).badge_id, ready.id)
+
+        rows = {row["id"]: row for row in progress_for(self.consumer)}
+        self.assertFalse(rows[soon.id]["earnable"])
+        self.assertFalse(rows[soon.id]["earned"])
+        self.assertEqual(rows[soon.id]["progress"], {"current": 0, "target": 1})
+        self.assertIsNone(rows[soon.id]["cta"])
+        self.assertTrue(rows[ready.id]["earnable"])
+        self.assertTrue(rows[ready.id]["earned"])
+        self.assertEqual(rows[ready.id]["progress"], {"current": 1, "target": 1})
+
 
 class BadgeHookTests(TestCase):
     def setUp(self):
@@ -413,8 +454,37 @@ class BadgeBackfillTests(TestCase):
         award.refresh_from_db()
         self.assertEqual(award.seen_at, award.awarded_at)
 
+    def test_backfill_skips_a_not_earnable_badge(self):
+        soon = _badge(Constants.BADGE_RULE_EXERCISE_RUNS, 1, title="Soon")
+        soon.earnable = False
+        soon.save(update_fields=["earnable", "updated_at"])
+        Badge.objects.create(
+            title="No rule",
+            description="",
+            rule=None,
+            threshold=1,
+            earnable=False,
+            status=Constants.BADGE_STATUS_PUBLISHED,
+            order=2,
+            group=_practice_group(),
+        )
+        _run(self.consumer, self.exercise)
+
+        dry = self._run_command()
+        self.assertIn("candidates 0", dry)
+        self.assertIn("awarded 0", dry)
+        applied = self._run_command("--apply")
+        self.assertIn("candidates 0", applied)
+        self.assertIn("awarded 0", applied)
+        self.assertFalse(BadgeAward.objects.filter(badge=soon).exists())
+        self.assertEqual(BadgeAward.objects.count(), 0)
+
 
 class BadgeApiTests(BaseTest):
+    def setUp(self):
+        super().setUp()
+        self.group = _practice_group()
+
     def endpoint(self):
         return "badges"
 
@@ -431,6 +501,7 @@ class BadgeApiTests(BaseTest):
             "description": "",
             "rule": Constants.BADGE_RULE_EXERCISE_RUNS,
             "threshold": 1,
+            "group": self.group.id,
         }
         data.update(overrides)
         return data
@@ -513,7 +584,6 @@ class BadgeApiTests(BaseTest):
     def test_display_fields_round_trip_and_cta_is_a_pair(self):
         created = self._post_badge(
             self._body(
-                category=Constants.BADGE_CATEGORY_GETTING_STARTED,
                 icon="heart",
                 cta_label="Turn on reminders",
                 cta_destination=Constants.BADGE_DESTINATION_SETTINGS_NOTIFICATIONS,
@@ -521,7 +591,7 @@ class BadgeApiTests(BaseTest):
             )
         )
         self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.json)
-        self.assertEqual(created.json["category"], Constants.BADGE_CATEGORY_GETTING_STARTED)
+        self.assertEqual(created.json["group"], self.group.id)
         self.assertEqual(created.json["icon"], "heart")
         self.assertEqual(created.json["cta_label"], "Turn on reminders")
         self.assertEqual(
@@ -535,13 +605,12 @@ class BadgeApiTests(BaseTest):
             access_token=self.admin_one_access_token,
         )
         row = next(item for item in listed.json if item["id"] == created.json["id"])
-        self.assertEqual(row["category"], Constants.BADGE_CATEGORY_GETTING_STARTED)
+        self.assertEqual(row["group"], self.group.id)
         self.assertEqual(row["icon"], "heart")
 
         updated = ApiTestCase._patch(
             f"/badges/{created.json['id']}",
             {
-                "category": Constants.BADGE_CATEGORY_REFLECTION,
                 "icon": "bell",
                 "cta_label": "Open chat",
                 "cta_destination": Constants.BADGE_DESTINATION_CHAT,
@@ -549,7 +618,7 @@ class BadgeApiTests(BaseTest):
             access_token=self.admin_one_access_token,
         )
         self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.json)
-        self.assertEqual(updated.json["category"], Constants.BADGE_CATEGORY_REFLECTION)
+        self.assertEqual(updated.json["group"], self.group.id)
         self.assertEqual(updated.json["icon"], "bell")
         self.assertEqual(updated.json["cta_label"], "Open chat")
         self.assertEqual(updated.json["cta_destination"], Constants.BADGE_DESTINATION_CHAT)
@@ -572,10 +641,6 @@ class BadgeApiTests(BaseTest):
         self.assertEqual(cleared.status_code, status.HTTP_400_BAD_REQUEST, cleared.json)
         self.assertIn("both", str(cleared.json["cta_label"]))
 
-        bad_category = self._post_badge(self._body(title="Bad category", category="nope"))
-        self.assertEqual(bad_category.status_code, status.HTTP_400_BAD_REQUEST, bad_category.json)
-        self.assertIn("category", bad_category.json)
-
         bad_destination = self._post_badge(
             self._body(
                 title="Bad destination",
@@ -592,7 +657,11 @@ class BadgeApiTests(BaseTest):
         )
         self.assertEqual(progress.status_code, status.HTTP_200_OK, progress.json)
         shown = next(item for item in progress.json if item["id"] == created.json["id"])
-        self.assertEqual(shown["category"], Constants.BADGE_CATEGORY_REFLECTION)
+        self.assertEqual(
+            shown["group"],
+            {"id": self.group.id, "title": self.group.title, "order": self.group.order},
+        )
+        self.assertNotIn("category", shown)
         self.assertEqual(shown["icon"], "bell")
         self.assertEqual(
             shown["cta"],
@@ -612,8 +681,203 @@ class BadgeApiTests(BaseTest):
         earned_row = next(item for item in earned.json if item["id"] == created.json["id"])
         self.assertTrue(earned_row["earned"])
         self.assertIsNone(earned_row["cta"])
-        self.assertEqual(earned_row["category"], Constants.BADGE_CATEGORY_REFLECTION)
+        self.assertEqual(
+            earned_row["group"],
+            {"id": self.group.id, "title": self.group.title, "order": self.group.order},
+        )
         self.assertEqual(earned_row["icon"], "bell")
+
+    def test_coming_soon_badge_can_omit_its_rule(self):
+        body = self._body(
+            title="Coming soon",
+            earnable=False,
+            status=Constants.BADGE_STATUS_PUBLISHED,
+            cta_label="Go practice",
+            cta_destination=Constants.BADGE_DESTINATION_PRACTICE,
+        )
+        del body["rule"]
+        created = self._post_badge(body)
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.json)
+        self.assertFalse(created.json["earnable"])
+        self.assertIsNone(created.json["rule"])
+        self.assertEqual(created.json["threshold"], 1)
+
+        missing = self._body(title="Needs a rule", earnable=True)
+        del missing["rule"]
+        rejected = self._post_badge(missing)
+        self.assertEqual(rejected.status_code, status.HTTP_400_BAD_REQUEST, rejected.json)
+        self.assertIn("rule", str(rejected.json["rule"]).lower())
+
+        listed = ApiTestCase._get(
+            "/badges",
+            query_params_dict={"paginated": "false"},
+            access_token=self.admin_one_access_token,
+        )
+        row = next(item for item in listed.json if item["id"] == created.json["id"])
+        self.assertFalse(row["earnable"])
+        self.assertIsNone(row["rule"])
+
+        progress = ApiTestCase._get(
+            "/progress/badges",
+            access_token=self.consumer_one_access_token,
+        )
+        shown = next(item for item in progress.json if item["id"] == created.json["id"])
+        self.assertFalse(shown["earnable"])
+        self.assertFalse(shown["earned"])
+        self.assertEqual(shown["progress"], {"current": 0, "target": 1})
+        self.assertIsNone(shown["cta"])
+        for key in ("id", "title", "description", "image", "rule", "threshold", "awardedAt", "seen"):
+            self.assertIn(key, shown)
+
+        exercise = _exercise(1)
+        _run(self.consumer_one, exercise)
+        self.assertEqual(evaluate_badges(self.consumer_one, Constants.BADGE_RULE_EXERCISE_RUNS), 0)
+        self.assertFalse(BadgeAward.objects.filter(badge_id=created.json["id"]).exists())
+
+        still = ApiTestCase._get(
+            "/progress/badges",
+            access_token=self.consumer_one_access_token,
+        )
+        still_row = next(item for item in still.json if item["id"] == created.json["id"])
+        self.assertFalse(still_row["earned"])
+        self.assertEqual(still_row["progress"], {"current": 0, "target": 1})
+        self.assertIsNone(still_row["cta"])
+
+        flipped = ApiTestCase._patch(
+            f"/badges/{created.json['id']}",
+            {"earnable": True},
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(flipped.status_code, status.HTTP_400_BAD_REQUEST, flipped.json)
+        self.assertIn("rule", str(flipped.json["rule"]).lower())
+
+    def test_badge_groups(self):
+        seeded = list(
+            BadgeGroup.objects.filter(
+                title__in=[
+                    "Getting started",
+                    "Practice",
+                    "Reflection",
+                    "Chatting with Toni",
+                ]
+            )
+            .order_by("order", "id")
+            .values_list("title", "order")
+        )
+        self.assertEqual(
+            seeded,
+            [
+                ("Getting started", 1),
+                ("Practice", 2),
+                ("Reflection", 3),
+                ("Chatting with Toni", 4),
+            ],
+        )
+
+        denied = ApiTestCase._post(
+            "/badge-groups",
+            {"title": "Sleep", "order": 5},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN, denied.json)
+
+        created = ApiTestCase._post(
+            "/badge-groups",
+            {"title": "Sleep", "order": 5},
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.json)
+        self.assertTrue(created.json["id"].startswith("bgrp_"))
+        self.assertEqual(created.json["title"], "Sleep")
+        self.assertEqual(created.json["order"], 5)
+
+        updated = ApiTestCase._patch(
+            f"/badge-groups/{created.json['id']}",
+            {"title": "Rest", "order": 6},
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.json)
+        self.assertEqual(updated.json["title"], "Rest")
+        self.assertEqual(updated.json["order"], 6)
+
+        listed = ApiTestCase._get(
+            "/badge-groups",
+            query_params_dict={"paginated": "false"},
+            access_token=self.admin_one_access_token,
+        )
+        row = next(item for item in listed.json if item["id"] == created.json["id"])
+        self.assertEqual(row["title"], "Rest")
+        self.assertEqual(row["order"], 6)
+
+        removed = ApiTestCase._delete(
+            f"/badge-groups/{created.json['id']}",
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(removed.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(BadgeGroup.objects.filter(id=created.json["id"]).exists())
+
+        missing = self._body(title="No group")
+        del missing["group"]
+        rejected = self._post_badge(missing)
+        self.assertEqual(rejected.status_code, status.HTTP_400_BAD_REQUEST, rejected.json)
+        self.assertIn("group", rejected.json)
+        self.assertIn("group", str(rejected.json["group"]).lower())
+
+        unknown = self._post_badge(self._body(title="Unknown group", group="bgrp_missing"))
+        self.assertEqual(unknown.status_code, status.HTTP_400_BAD_REQUEST, unknown.json)
+        self.assertIn("group", unknown.json)
+        self.assertIn("exist", str(unknown.json["group"]).lower())
+
+        shelf = ApiTestCase._post(
+            "/badge-groups",
+            {"title": "Focus", "order": 8},
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(shelf.status_code, status.HTTP_201_CREATED, shelf.json)
+        badge = self._post_badge(
+            self._body(
+                title="In a group",
+                group=shelf.json["id"],
+                status=Constants.BADGE_STATUS_PUBLISHED,
+            )
+        )
+        self.assertEqual(badge.status_code, status.HTTP_201_CREATED, badge.json)
+        self.assertEqual(badge.json["group"], shelf.json["id"])
+
+        moved = ApiTestCase._patch(
+            f"/badges/{badge.json['id']}",
+            {"group": self.group.id},
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(moved.status_code, status.HTTP_200_OK, moved.json)
+        self.assertEqual(moved.json["group"], self.group.id)
+        moved_back = ApiTestCase._patch(
+            f"/badges/{badge.json['id']}",
+            {"group": shelf.json["id"]},
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(moved_back.status_code, status.HTTP_200_OK, moved_back.json)
+        self.assertEqual(moved_back.json["group"], shelf.json["id"])
+
+        progress = ApiTestCase._get(
+            "/progress/badges",
+            access_token=self.consumer_one_access_token,
+        )
+        shown = next(item for item in progress.json if item["id"] == badge.json["id"])
+        self.assertEqual(
+            shown["group"],
+            {"id": shelf.json["id"], "title": "Focus", "order": 8},
+        )
+        self.assertNotIn("category", shown)
+
+        refused = ApiTestCase._delete(
+            f"/badge-groups/{shelf.json['id']}",
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(refused.status_code, status.HTTP_400_BAD_REQUEST, refused.json)
+        self.assertIn("badge", str(refused.json).lower())
+        self.assertTrue(BadgeGroup.objects.filter(id=shelf.json["id"]).exists())
+        self.assertTrue(Badge.objects.filter(id=badge.json["id"]).exists())
 
     def test_progress_and_seen_are_the_signed_in_consumer_only(self):
         image = Image.objects.create(
