@@ -13,6 +13,8 @@ from ..utils.Serializers import (
 
 _CTA_PAIR_MESSAGE = "Set both the button label and destination, or leave both empty."
 _RULE_REQUIRED_MESSAGE = "An earnable badge needs a rule."
+_MILESTONE_REQUIRED_MESSAGE = "A milestone badge needs a milestone."
+_MILESTONE_FORBIDDEN_MESSAGE = "Only a milestone badge can have a milestone."
 _GROUP_REQUIRED_MESSAGE = "A badge needs a group."
 _GROUP_UNKNOWN_MESSAGE = "No badge group with this id exists."
 _GROUP_ERRORS = {
@@ -80,6 +82,32 @@ def validate_earnable_rule(serializer, attrs):
     return attrs
 
 
+def validate_milestone_key(serializer, attrs):
+    """A milestone badge names its event. Every other rule leaves that empty."""
+    instance = getattr(serializer, "instance", None)
+    if "rule" in attrs:
+        rule = attrs.get("rule")
+    elif instance is not None:
+        rule = instance.rule
+    else:
+        rule = None
+    if "milestone_key" in attrs:
+        key = attrs.get("milestone_key")
+        if _cta_is_blank(key):
+            key = None
+        attrs["milestone_key"] = key
+    elif instance is not None:
+        key = instance.milestone_key
+    else:
+        key = None
+    if rule == Constants.BADGE_RULE_MILESTONE:
+        if key not in Constants.BADGE_MILESTONES:
+            raise serializers.ValidationError({"milestone_key": _MILESTONE_REQUIRED_MESSAGE})
+    elif key:
+        raise serializers.ValidationError({"milestone_key": _MILESTONE_FORBIDDEN_MESSAGE})
+    return attrs
+
+
 class BadgeCreateSerializer(CreateModelSerializer):
     rule = serializers.ChoiceField(
         choices=Constants.BADGE_RULES,
@@ -109,6 +137,12 @@ class BadgeCreateSerializer(CreateModelSerializer):
         allow_null=True,
         default=None,
     )
+    milestone_key = serializers.ChoiceField(
+        choices=Constants.BADGE_MILESTONES,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
 
     class Meta:
         model = Badge
@@ -125,6 +159,7 @@ class BadgeCreateSerializer(CreateModelSerializer):
             "icon",
             "cta_label",
             "cta_destination",
+            "milestone_key",
         ]
         extra_kwargs = {
             "image": {"required": False, "allow_null": True},
@@ -137,7 +172,8 @@ class BadgeCreateSerializer(CreateModelSerializer):
             attrs["order"] = last.order + 1 if last else 1
         attrs["description"] = attrs.get("description") or ""
         attrs = validate_cta_pair(self, attrs)
-        return validate_earnable_rule(self, attrs)
+        attrs = validate_earnable_rule(self, attrs)
+        return validate_milestone_key(self, attrs)
 
 
 class BadgeEditSerializer(EditModelSerializer):
@@ -164,6 +200,12 @@ class BadgeEditSerializer(EditModelSerializer):
         required=False,
         allow_null=True,
     )
+    milestone_key = serializers.ChoiceField(
+        choices=Constants.BADGE_MILESTONES,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
 
     class Meta:
         model = Badge
@@ -180,6 +222,7 @@ class BadgeEditSerializer(EditModelSerializer):
             "icon",
             "cta_label",
             "cta_destination",
+            "milestone_key",
         ]
         extra_kwargs = {
             "image": {"required": False, "allow_null": True},
@@ -187,7 +230,8 @@ class BadgeEditSerializer(EditModelSerializer):
 
     def validate(self, attrs):
         attrs = validate_cta_pair(self, attrs)
-        return validate_earnable_rule(self, attrs)
+        attrs = validate_earnable_rule(self, attrs)
+        return validate_milestone_key(self, attrs)
 
 
 class BadgeListSerializer(ListModelSerializer):
@@ -225,6 +269,7 @@ class BadgeAdminListSerializer(BadgeListSerializer):
             "icon",
             "cta_label",
             "cta_destination",
+            "milestone_key",
         ]
 
 

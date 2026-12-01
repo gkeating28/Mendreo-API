@@ -21,7 +21,7 @@ from ..message.models import Message
 from ..progress.models import ScaleSubmission
 from ..session.models import Session
 from ..utils import Constants
-from .models import Badge, BadgeAward
+from .models import Badge, BadgeAward, ConsumerMilestone
 
 logger = logging.getLogger(__name__)
 
@@ -244,8 +244,42 @@ COUNTERS = {
 }
 
 
+def count_milestone(consumer, key) -> int:
+    """1 when this consumer has reported that milestone, otherwise 0.
+
+    Milestone badges are not in COUNTERS. Each badge names its own key, and
+    backfill does not count these because nothing was stored before the report.
+    """
+    if not key:
+        return 0
+    if ConsumerMilestone.objects.filter(consumer=consumer, key=key).exists():
+        return 1
+    return 0
+
+
+def record_milestone(consumer, key):
+    """Store the milestone once. A repeat returns the original row and False."""
+    existing = ConsumerMilestone.objects.filter(consumer=consumer, key=key).first()
+    if existing is not None:
+        return existing, False
+    try:
+        row = ConsumerMilestone.objects.create(
+            consumer=consumer,
+            key=key,
+            achieved_at=timezone.now(),
+        )
+    except IntegrityError:
+        return ConsumerMilestone.objects.get(consumer=consumer, key=key), False
+    return row, True
+
+
 def count_for_backfill(consumer, rule: str) -> int:
-    """Live counts, except streak badges use the longest streak ever."""
+    """Live counts, except streak badges use the longest streak ever.
+
+    A milestone has no history, so this stays 0 and backfill awards nothing.
+    """
+    if rule == Constants.BADGE_RULE_MILESTONE:
+        return 0
     if rule == Constants.BADGE_RULE_EXERCISE_STREAK_DAYS:
         return longest_exercise_streak_days(consumer)
     if rule == Constants.BADGE_RULE_REFLECTION_STREAK_DAYS:
@@ -307,10 +341,16 @@ def evaluate_badges(consumer, rule: str) -> int:
     rule, and badges that are not earnable are skipped.
     Returns the number of awards created.
     """
-    counter = COUNTERS.get(rule)
-    if counter is None or consumer is None:
+    if consumer is None:
         return 0
-    count = counter(consumer)
+    milestone = rule == Constants.BADGE_RULE_MILESTONE
+    if milestone:
+        count = 0
+    else:
+        counter = COUNTERS.get(rule)
+        if counter is None:
+            return 0
+        count = counter(consumer)
     badges = _awardable_badges(rule)
     existing = set(
         BadgeAward.objects.filter(consumer=consumer, badge__in=badges).values_list(
@@ -323,7 +363,8 @@ def evaluate_badges(consumer, rule: str) -> int:
             continue
         if badge.id in existing or badge.threshold < 1:
             continue
-        if count < badge.threshold:
+        reached = count_milestone(consumer, badge.milestone_key) if milestone else count
+        if reached < badge.threshold:
             continue
         if _award(consumer, badge, seen=False):
             created += 1
@@ -399,11 +440,14 @@ def progress_for(consumer) -> list[dict]:
             current = 0
             earned = False
         else:
-            if badge.rule not in counts:
-                counts[badge.rule] = count_for_rule(consumer, badge.rule)
             award = awards.get(badge.id)
-            current = counts[badge.rule]
             earned = award is not None
+            if badge.rule == Constants.BADGE_RULE_MILESTONE:
+                current = count_milestone(consumer, badge.milestone_key)
+            else:
+                if badge.rule not in counts:
+                    counts[badge.rule] = count_for_rule(consumer, badge.rule)
+                current = counts[badge.rule]
             if earned and badge.rule in DAY_PROGRESS_RULES:
                 current = target
             elif target >= 0:
@@ -456,12 +500,13 @@ def backfill_badges(*, apply: bool) -> tuple[int, int]:
     """Award published earnable badges already earned. seen_at matches awarded_at.
 
     Badges that are not earnable, or have no rule, are skipped.
+    Milestone badges have no history, so they are skipped too.
     Returns (candidates, awarded). Dry runs write nothing and report awarded 0.
     """
     badges = list(_awardable_badges().order_by("order", "id"))
     if not badges:
         return 0, 0
-    rules = {badge.rule for badge in badges}
+    rules = {badge.rule for badge in badges if badge.rule != Constants.BADGE_RULE_MILESTONE}
     consumer_ids = list(Consumer.objects.values_list("pk", flat=True))
     candidates = 0
     awarded = 0
@@ -476,6 +521,8 @@ def backfill_badges(*, apply: bool) -> tuple[int, int]:
             )
         )
         for badge in badges:
+            if badge.rule == Constants.BADGE_RULE_MILESTONE:
+                continue
             if not badge.earnable or not badge.rule:
                 continue
             if badge.id in existing or badge.threshold < 1:

@@ -1,6 +1,6 @@
 from django.urls import path
 
-from ..badge.views import ProgressBadges, ProgressBadgesSeen
+from ..badge.views import ProgressBadges, ProgressBadgesSeen, ProgressMilestones
 from .views import (
     CheckIns,
     Insights,
@@ -19,6 +19,7 @@ urlpatterns = [
     path("/patterns", Patterns.as_view()),
     path("/streaks", Streaks.as_view()),
     path("/check-ins", CheckIns.as_view()),
+    path("/milestones", ProgressMilestones.as_view()),
     path("/badges/seen", ProgressBadgesSeen.as_view()),
     path("/badges", ProgressBadges.as_view()),
     path("/observations/<str:id>", Observation.as_view()),

@@ -8,7 +8,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework import status
 
-from api.badge.models import Badge, BadgeAward, BadgeGroup
+from api.badge.models import Badge, BadgeAward, BadgeGroup, ConsumerMilestone
 from api.badge.services import (
     count_chat_sessions,
     count_check_in_days,
@@ -16,6 +16,7 @@ from api.badge.services import (
     count_distinct_exercises,
     count_exercise_runs,
     count_exercise_streak_days,
+    count_milestone,
     count_reflected_runs,
     count_reflection_streak_days,
     evaluate_badges,
@@ -50,7 +51,18 @@ def _practice_group():
     return group
 
 
-def _badge(rule, threshold=1, *, status=None, order=1, title="Badge", image=None, group=None):
+def _badge(
+    rule,
+    threshold=1,
+    *,
+    status=None,
+    order=1,
+    title="Badge",
+    image=None,
+    group=None,
+    earnable=True,
+    milestone_key=None,
+):
     return Badge.objects.create(
         title=title,
         description="",
@@ -60,6 +72,8 @@ def _badge(rule, threshold=1, *, status=None, order=1, title="Badge", image=None
         order=order,
         image=image,
         group=group or _practice_group(),
+        earnable=earnable,
+        milestone_key=milestone_key,
     )
 
 
@@ -735,6 +749,96 @@ class BadgeBackfillTests(TestCase):
         self.assertIn("awarded 1", applied)
         self.assertEqual(BadgeAward.objects.filter(badge=badge).count(), 1)
 
+    def test_backfill_skips_milestone_badges(self):
+        badge = _badge(
+            Constants.BADGE_RULE_MILESTONE,
+            1,
+            title="Finished the tour",
+            milestone_key=Constants.BADGE_MILESTONE_TOUR_FINISHED,
+        )
+        ConsumerMilestone.objects.create(
+            consumer=self.consumer,
+            key=Constants.BADGE_MILESTONE_TOUR_FINISHED,
+            achieved_at=timezone.now(),
+        )
+        _badge(
+            Constants.BADGE_RULE_MILESTONE,
+            1,
+            title="Coming soon",
+            order=2,
+            earnable=False,
+            milestone_key=Constants.BADGE_MILESTONE_PUSH_ENABLED,
+        )
+
+        dry = self._run_command()
+        self.assertIn("candidates 0", dry)
+        self.assertIn("awarded 0", dry)
+        applied = self._run_command("--apply")
+        self.assertIn("candidates 0", applied)
+        self.assertIn("awarded 0", applied)
+        self.assertFalse(BadgeAward.objects.filter(badge=badge).exists())
+
+
+class BadgeMilestoneTests(TestCase):
+    def setUp(self):
+        self.consumer = _consumer()
+
+    def test_a_milestone_counts_only_for_its_own_key(self):
+        tour = _badge(
+            Constants.BADGE_RULE_MILESTONE,
+            1,
+            title="Finished the tour",
+            milestone_key=Constants.BADGE_MILESTONE_TOUR_FINISHED,
+        )
+        insights = _badge(
+            Constants.BADGE_RULE_MILESTONE,
+            1,
+            title="Opened insights",
+            order=2,
+            milestone_key=Constants.BADGE_MILESTONE_INSIGHTS_OPENED,
+        )
+        coming = _badge(
+            Constants.BADGE_RULE_MILESTONE,
+            1,
+            title="Coming soon",
+            order=3,
+            earnable=False,
+            milestone_key=Constants.BADGE_MILESTONE_PUSH_ENABLED,
+        )
+        self.assertEqual(count_milestone(self.consumer, Constants.BADGE_MILESTONE_TOUR_FINISHED), 0)
+        before = {row["id"]: row for row in progress_for(self.consumer)}
+        self.assertEqual(before[tour.id]["progress"], {"current": 0, "target": 1})
+        self.assertFalse(before[tour.id]["earned"])
+        self.assertEqual(before[coming.id]["progress"], {"current": 0, "target": 1})
+        self.assertFalse(before[coming.id]["earned"])
+
+        ConsumerMilestone.objects.create(
+            consumer=self.consumer,
+            key=Constants.BADGE_MILESTONE_TOUR_FINISHED,
+            achieved_at=timezone.now(),
+        )
+        ConsumerMilestone.objects.create(
+            consumer=self.consumer,
+            key=Constants.BADGE_MILESTONE_PUSH_ENABLED,
+            achieved_at=timezone.now(),
+        )
+        self.assertEqual(count_milestone(self.consumer, Constants.BADGE_MILESTONE_TOUR_FINISHED), 1)
+        self.assertEqual(count_milestone(self.consumer, Constants.BADGE_MILESTONE_INSIGHTS_OPENED), 0)
+
+        self.assertEqual(evaluate_badges(self.consumer, Constants.BADGE_RULE_MILESTONE), 1)
+        self.assertEqual(evaluate_badges(self.consumer, Constants.BADGE_RULE_MILESTONE), 0)
+        self.assertEqual(BadgeAward.objects.filter(badge=tour).count(), 1)
+        self.assertFalse(BadgeAward.objects.filter(badge=insights).exists())
+        self.assertFalse(BadgeAward.objects.filter(badge=coming).exists())
+
+        after = {row["id"]: row for row in progress_for(self.consumer)}
+        self.assertTrue(after[tour.id]["earned"])
+        self.assertEqual(after[tour.id]["progress"], {"current": 1, "target": 1})
+        self.assertFalse(after[insights.id]["earned"])
+        self.assertEqual(after[insights.id]["progress"], {"current": 0, "target": 1})
+        self.assertFalse(after[coming.id]["earned"])
+        self.assertEqual(after[coming.id]["progress"], {"current": 0, "target": 1})
+
 
 class BadgeApiTests(BaseTest):
     def setUp(self):
@@ -1335,4 +1439,120 @@ class BadgeApiTests(BaseTest):
         self.assertIsNotNone(talk.reflected_at)
         self.assertTrue(
             BadgeAward.objects.filter(consumer=self.consumer_one, badge=second).exists()
+        )
+
+    def test_recording_a_milestone_awards_only_the_signed_in_consumer(self):
+        created = self._post_badge(
+            self._body(
+                title="Finished the tour",
+                rule=Constants.BADGE_RULE_MILESTONE,
+                threshold=1,
+                milestone_key=Constants.BADGE_MILESTONE_TOUR_FINISHED,
+                status=Constants.BADGE_STATUS_PUBLISHED,
+            )
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.json)
+        self.assertEqual(created.json["rule"], Constants.BADGE_RULE_MILESTONE)
+        self.assertEqual(created.json["milestone_key"], Constants.BADGE_MILESTONE_TOUR_FINISHED)
+
+        missing = self._post_badge(
+            self._body(title="No event", rule=Constants.BADGE_RULE_MILESTONE, threshold=1)
+        )
+        self.assertEqual(missing.status_code, status.HTTP_400_BAD_REQUEST, missing.json)
+        self.assertIn("milestone", str(missing.json["milestone_key"]).lower())
+
+        extra = self._post_badge(
+            self._body(
+                title="Not a milestone",
+                rule=Constants.BADGE_RULE_EXERCISE_RUNS,
+                milestone_key=Constants.BADGE_MILESTONE_TOUR_FINISHED,
+            )
+        )
+        self.assertEqual(extra.status_code, status.HTTP_400_BAD_REQUEST, extra.json)
+        self.assertIn("milestone", str(extra.json["milestone_key"]).lower())
+
+        unknown_key = self._post_badge(
+            self._body(
+                title="Bad event",
+                rule=Constants.BADGE_RULE_MILESTONE,
+                milestone_key="opened_the_app",
+            )
+        )
+        self.assertEqual(unknown_key.status_code, status.HTTP_400_BAD_REQUEST, unknown_key.json)
+        self.assertIn("milestone_key", unknown_key.json)
+
+        anonymous = ApiTestCase._post(
+            "/progress/milestones",
+            {"key": Constants.BADGE_MILESTONE_TOUR_FINISHED},
+        )
+        self.assertEqual(anonymous.status_code, status.HTTP_401_UNAUTHORIZED)
+        admin = ApiTestCase._post(
+            "/progress/milestones",
+            {"key": Constants.BADGE_MILESTONE_TOUR_FINISHED},
+            access_token=self.admin_one_access_token,
+        )
+        self.assertEqual(admin.status_code, status.HTTP_403_FORBIDDEN)
+
+        rejected = ApiTestCase._post(
+            "/progress/milestones",
+            {"key": "opened_the_app"},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(rejected.status_code, status.HTTP_400_BAD_REQUEST, rejected.json)
+        self.assertFalse(ConsumerMilestone.objects.filter(consumer=self.consumer_one).exists())
+
+        other = Auth.create_consumer()
+        recorded = ApiTestCase._post(
+            "/progress/milestones",
+            {
+                "key": Constants.BADGE_MILESTONE_TOUR_FINISHED,
+                "consumer": other.pk,
+            },
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(recorded.status_code, status.HTTP_200_OK, recorded.json)
+        self.assertEqual(recorded.json["key"], Constants.BADGE_MILESTONE_TOUR_FINISHED)
+        self.assertTrue(recorded.json["achieved_at"])
+        own = ConsumerMilestone.objects.get(consumer=self.consumer_one)
+        self.assertEqual(own.key, Constants.BADGE_MILESTONE_TOUR_FINISHED)
+        self.assertFalse(ConsumerMilestone.objects.filter(consumer=other).exists())
+        self.assertEqual(
+            BadgeAward.objects.filter(
+                consumer=self.consumer_one,
+                badge_id=created.json["id"],
+            ).count(),
+            1,
+        )
+        self.assertFalse(BadgeAward.objects.filter(consumer=other).exists())
+
+        again = ApiTestCase._post(
+            "/progress/milestones",
+            {"key": Constants.BADGE_MILESTONE_TOUR_FINISHED},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(again.status_code, status.HTTP_200_OK, again.json)
+        self.assertEqual(again.json["achieved_at"], recorded.json["achieved_at"])
+        self.assertEqual(ConsumerMilestone.objects.filter(consumer=self.consumer_one).count(), 1)
+        self.assertEqual(BadgeAward.objects.filter(consumer=self.consumer_one).count(), 1)
+
+        progress = ApiTestCase._get(
+            "/progress/badges",
+            access_token=self.consumer_one_access_token,
+        )
+        shown = next(item for item in progress.json if item["id"] == created.json["id"])
+        self.assertEqual(shown["progress"], {"current": 1, "target": 1})
+        self.assertTrue(shown["earned"])
+
+        with patch("api.badge.services.evaluate_badges", side_effect=RuntimeError("badge boom")):
+            crashed = ApiTestCase._post(
+                "/progress/milestones",
+                {"key": Constants.BADGE_MILESTONE_INSIGHTS_OPENED},
+                access_token=self.consumer_one_access_token,
+            )
+        self.assertEqual(crashed.status_code, status.HTTP_200_OK, crashed.json)
+        self.assertTrue(
+            ConsumerMilestone.objects.filter(
+                consumer=self.consumer_one,
+                key=Constants.BADGE_MILESTONE_INSIGHTS_OPENED,
+            ).exists()
         )

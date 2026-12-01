@@ -16,7 +16,7 @@ from .serializers import (
     BadgeGroupListSerializer,
     BadgeListSerializer,
 )
-from .services import mark_badges_seen, progress_for
+from .services import mark_badges_seen, progress_for, record_milestone, schedule_badge_evaluation
 
 from ..utils import Constants
 from ..utils.Permissions import IsAdminPermission, IsConsumerPermission
@@ -152,3 +152,31 @@ class ProgressBadgesSeen(SmartAPIView):
         consumer = self.get_consumer_from_request()
         ids = mark_badges_seen(consumer, [item.strip() for item in raw])
         return Response({"ids": ids}, status=status.HTTP_200_OK)
+
+
+class ProgressMilestones(SmartAPIView):
+    """POST /progress/milestones. Body: {"key": "tour_finished"}.
+
+    Records the milestone for the signed-in consumer. The body cannot name another consumer.
+    """
+
+    permission_classes = [IsConsumerPermission]
+
+    def has_permission(self, request, method):
+        return method == "POST"
+
+    def post(self, request):
+        key = request.data.get("key") if isinstance(request.data, dict) else None
+        if key not in Constants.BADGE_MILESTONES:
+            return Response(
+                {"key": "Unknown milestone."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        consumer = self.get_consumer_from_request()
+        milestone, created = record_milestone(consumer, key)
+        if created:
+            schedule_badge_evaluation(consumer, Constants.BADGE_RULE_MILESTONE)
+        return Response(
+            {"key": milestone.key, "achieved_at": milestone.achieved_at.isoformat()},
+            status=status.HTTP_200_OK,
+        )
