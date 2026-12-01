@@ -131,17 +131,33 @@ def _award(consumer, badge, *, seen: bool) -> bool:
     return True
 
 
-def evaluate_badges(consumer, rule: str) -> int:
-    """Award every published badge of this rule whose count is already met.
+def _awardable_badges(rule=None):
+    """Published badges that can still be awarded.
 
-    Existing awards are left alone, including seen_at. Draft badges are skipped.
+    A coming-soon badge (earnable false, or no rule yet) is never included.
+    """
+    query = (
+        Badge.objects.filter(status=Constants.BADGE_STATUS_PUBLISHED, earnable=True)
+        .exclude(rule__isnull=True)
+        .exclude(rule="")
+    )
+    if rule is not None:
+        query = query.filter(rule=rule)
+    return query
+
+
+def evaluate_badges(consumer, rule: str) -> int:
+    """Award every published earnable badge of this rule whose count is already met.
+
+    Existing awards are left alone, including seen_at. Drafts, badges with no
+    rule, and badges that are not earnable are skipped.
     Returns the number of awards created.
     """
     counter = COUNTERS.get(rule)
     if counter is None or consumer is None:
         return 0
     count = counter(consumer)
-    badges = Badge.objects.filter(status=Constants.BADGE_STATUS_PUBLISHED, rule=rule)
+    badges = _awardable_badges(rule)
     existing = set(
         BadgeAward.objects.filter(consumer=consumer, badge__in=badges).values_list(
             "badge_id", flat=True
@@ -149,6 +165,8 @@ def evaluate_badges(consumer, rule: str) -> int:
     )
     created = 0
     for badge in badges:
+        if not badge.earnable or not badge.rule:
+            continue
         if badge.id in existing or badge.threshold < 1:
             continue
         if count < badge.threshold:
@@ -210,7 +228,7 @@ def progress_for(consumer) -> list[dict]:
     """Every published badge, in catalogue order, with this consumer's own progress."""
     badges = list(
         Badge.objects.filter(status=Constants.BADGE_STATUS_PUBLISHED)
-        .select_related("image")
+        .select_related("image", "group")
         .order_by("order", "id")
     )
     awards = {
@@ -220,14 +238,20 @@ def progress_for(consumer) -> list[dict]:
     counts = {}
     payload = []
     for badge in badges:
-        if badge.rule not in counts:
-            counts[badge.rule] = count_for_rule(consumer, badge.rule)
-        award = awards.get(badge.id)
         target = badge.threshold
-        current = counts[badge.rule]
-        if target >= 0:
-            current = min(current, target)
-        earned = award is not None
+        # Coming soon: show the badge, but do not count activity or offer the button.
+        if not badge.earnable:
+            award = None
+            current = 0
+            earned = False
+        else:
+            if badge.rule not in counts:
+                counts[badge.rule] = count_for_rule(consumer, badge.rule)
+            award = awards.get(badge.id)
+            current = counts[badge.rule]
+            if target >= 0:
+                current = min(current, target)
+            earned = award is not None
         payload.append(
             {
                 "id": badge.id,
@@ -240,9 +264,14 @@ def progress_for(consumer) -> list[dict]:
                 "awardedAt": award.awarded_at.isoformat() if award else None,
                 "seen": bool(award and award.seen_at),
                 "progress": {"current": current, "target": target},
-                "category": badge.category,
+                "group": {
+                    "id": badge.group_id,
+                    "title": badge.group.title,
+                    "order": badge.group.order,
+                },
                 "icon": badge.icon or "",
-                "cta": _progress_cta(badge, earned),
+                "cta": None if not badge.earnable else _progress_cta(badge, earned),
+                "earnable": bool(badge.earnable),
             }
         )
     return payload
@@ -268,13 +297,12 @@ def mark_badges_seen(consumer, badge_ids: list[str]) -> list[str]:
 
 
 def backfill_badges(*, apply: bool) -> tuple[int, int]:
-    """Award published badges already earned. seen_at matches awarded_at.
+    """Award published earnable badges already earned. seen_at matches awarded_at.
 
+    Badges that are not earnable, or have no rule, are skipped.
     Returns (candidates, awarded). Dry runs write nothing and report awarded 0.
     """
-    badges = list(
-        Badge.objects.filter(status=Constants.BADGE_STATUS_PUBLISHED).order_by("order", "id")
-    )
+    badges = list(_awardable_badges().order_by("order", "id"))
     if not badges:
         return 0, 0
     rules = {badge.rule for badge in badges}
@@ -292,6 +320,8 @@ def backfill_badges(*, apply: bool) -> tuple[int, int]:
             )
         )
         for badge in badges:
+            if not badge.earnable or not badge.rule:
+                continue
             if badge.id in existing or badge.threshold < 1:
                 continue
             if counts.get(badge.rule, 0) < badge.threshold:

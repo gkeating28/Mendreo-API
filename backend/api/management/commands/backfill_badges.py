@@ -3,7 +3,8 @@ from django.core.management.base import BaseCommand
 
 class Command(BaseCommand):
     help = (
-        "Award published badges a consumer has already earned. "
+        "Award published earnable badges a consumer has already earned. "
+        "Badges that are not earnable, or have no rule, are skipped. "
         "Prints counts only. Dry-run unless --apply is set."
     )
 

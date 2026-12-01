@@ -31,6 +31,7 @@ urlpatterns = [
 
     path('exercises', include('api.exercise.urls')),
     path('badges', include('api.badge.urls')),
+    path('badge-groups', include('api.badge.group_urls')),
     path('exercise-summaries', include('api.exercise_summary.urls')),
 
     path('tags', include('api.tag.urls')),
