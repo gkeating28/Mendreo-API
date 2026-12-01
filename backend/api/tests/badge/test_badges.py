@@ -19,6 +19,7 @@ from api.badge.services import (
     count_milestone,
     count_reflected_runs,
     count_reflection_streak_days,
+    count_suggested_exercise_runs,
     evaluate_badges,
     longest_exercise_streak_days,
     longest_reflection_streak_days,
@@ -635,6 +636,33 @@ class BadgeHookTests(TestCase):
             1,
         )
 
+    def test_mark_completed_awards_a_suggested_run(self):
+        _badge(Constants.BADGE_RULE_SUGGESTED_EXERCISE_RUNS, 1)
+        chat = Session.objects.create(consumer=self.consumer, exercise=None)
+        plain = Session.objects.create(
+            consumer=self.consumer,
+            exercise=self.exercise,
+            completed=False,
+        )
+        with _quiet_close(), self.captureOnCommitCallbacks(execute=True):
+            plain.mark_completed()
+        self.assertEqual(
+            BadgeAward.objects.filter(badge__rule=Constants.BADGE_RULE_SUGGESTED_EXERCISE_RUNS).count(),
+            0,
+        )
+        linked = Session.objects.create(
+            consumer=self.consumer,
+            exercise=self.exercise,
+            completed=False,
+            suggested_by_session=chat,
+        )
+        with _quiet_close(), self.captureOnCommitCallbacks(execute=True):
+            linked.mark_completed()
+        self.assertEqual(
+            BadgeAward.objects.filter(badge__rule=Constants.BADGE_RULE_SUGGESTED_EXERCISE_RUNS).count(),
+            1,
+        )
+
 
 class BadgeBackfillTests(TestCase):
     def setUp(self):
@@ -777,6 +805,54 @@ class BadgeBackfillTests(TestCase):
         self.assertIn("candidates 0", applied)
         self.assertIn("awarded 0", applied)
         self.assertFalse(BadgeAward.objects.filter(badge=badge).exists())
+
+    def test_backfill_counts_historic_suggested_runs(self):
+        badge = _badge(Constants.BADGE_RULE_SUGGESTED_EXERCISE_RUNS, 1, title="Tried a suggestion")
+        chat = Session.objects.create(consumer=self.consumer, exercise=None)
+        _run(self.consumer, self.exercise, suggested_by_session=chat)
+        _run(self.consumer, self.exercise)
+
+        dry = self._run_command()
+        self.assertIn("candidates 1", dry)
+        self.assertIn("awarded 0", dry)
+        self.assertFalse(BadgeAward.objects.filter(badge=badge).exists())
+
+        applied = self._run_command("--apply")
+        self.assertIn("candidates 1", applied)
+        self.assertIn("awarded 1", applied)
+        self.assertEqual(BadgeAward.objects.filter(badge=badge).count(), 1)
+
+
+class BadgeSuggestedRunTests(TestCase):
+    def setUp(self):
+        self.consumer = _consumer()
+        self.exercise = _exercise(1)
+
+    def test_suggested_runs_count_linked_completions_and_cap_progress(self):
+        chat = Session.objects.create(consumer=self.consumer, exercise=None)
+        _run(self.consumer, self.exercise, suggested_by_session=chat)
+        _run(self.consumer, self.exercise, suggested_by_session=chat)
+        _run(self.consumer, self.exercise)
+        _run(self.consumer, self.exercise, suggested_by_session=chat, abandoned=True)
+        _run(self.consumer, self.exercise, suggested_by_session=chat, authoring_test=True)
+        self.assertEqual(count_suggested_exercise_runs(self.consumer), 2)
+
+        badge = _badge(Constants.BADGE_RULE_SUGGESTED_EXERCISE_RUNS, 1, title="Tried a suggestion")
+        row = progress_for(self.consumer)[0]
+        self.assertEqual(row["progress"], {"current": 1, "target": 1})
+        self.assertFalse(row["earned"])
+        self.assertEqual(
+            evaluate_badges(self.consumer, Constants.BADGE_RULE_SUGGESTED_EXERCISE_RUNS),
+            1,
+        )
+        self.assertEqual(
+            evaluate_badges(self.consumer, Constants.BADGE_RULE_SUGGESTED_EXERCISE_RUNS),
+            0,
+        )
+        self.assertEqual(BadgeAward.objects.filter(badge=badge).count(), 1)
+        earned = progress_for(self.consumer)[0]
+        self.assertTrue(earned["earned"])
+        self.assertEqual(earned["progress"], {"current": 1, "target": 1})
 
 
 class BadgeMilestoneTests(TestCase):
@@ -1329,6 +1405,16 @@ class BadgeApiTests(BaseTest):
         )
         self.assertEqual(distinct.status_code, status.HTTP_201_CREATED, distinct.json)
         self.assertEqual(distinct.json["rule"], Constants.BADGE_RULE_DISTINCT_EXERCISES)
+
+        suggested = self._post_badge(
+            self._body(
+                title="Tried a suggestion",
+                rule=Constants.BADGE_RULE_SUGGESTED_EXERCISE_RUNS,
+                threshold=1,
+            )
+        )
+        self.assertEqual(suggested.status_code, status.HTTP_201_CREATED, suggested.json)
+        self.assertEqual(suggested.json["rule"], Constants.BADGE_RULE_SUGGESTED_EXERCISE_RUNS)
 
         unknown = self._post_badge(self._body(title="Unknown rule", rule="calendar_days"))
         self.assertEqual(unknown.status_code, status.HTTP_400_BAD_REQUEST, unknown.json)

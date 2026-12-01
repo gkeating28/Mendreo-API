@@ -194,6 +194,36 @@ class Today(SmartAPIView):
         return method == "GET"
 
 
+def _accepted_suggestion_session(consumer, session_id, exercise_id):
+    """The consumer's own chat, when it accepted an offer for this exercise.
+
+    Anything else returns None. The start still proceeds.
+    """
+    try:
+        if not session_id or not exercise_id:
+            return None
+        chat = Session.objects.filter(
+            id=session_id,
+            consumer=consumer,
+            exercise__isnull=True,
+        ).first()
+        if chat is None:
+            return None
+        offers = (chat.cached_prompt_meta or {}).get("exercise_offers") or []
+        if not isinstance(offers, list):
+            return None
+        for row in offers:
+            if (
+                isinstance(row, dict)
+                and row.get("exercise_id") == exercise_id
+                and row.get("outcome") == "accepted"
+            ):
+                return chat
+    except Exception:
+        return None
+    return None
+
+
 class Start(SmartAPIView):
 
     permission_classes = [IsConsumerPermission]
@@ -206,9 +236,20 @@ class Start(SmartAPIView):
 
         consumer = self.get_consumer_from_request()
         force_new = bool(QueryParams.get_bool(request, "restart", False))
+        # A bad or unmatched suggestion id never blocks the start.
+        suggestion = None
+        if exercise is not None and not force_new:
+            suggestion = _accepted_suggestion_session(
+                consumer,
+                QueryParams.get_str(request, "suggestion_session_id"),
+                exercise.id,
+            )
 
         session = Session.get_or_create(
-            consumer=consumer, exercise=exercise, force_new=force_new
+            consumer=consumer,
+            exercise=exercise,
+            force_new=force_new,
+            suggested_by_session=suggestion,
         )
         session = SessionDetailSerializer.optimise(
             Session.objects.filter(id=session.id)
