@@ -107,6 +107,16 @@ class Session(SmartModel):
         on_delete=models.SET_NULL,
     )
 
+    # Exercise run opened from an accepted offer in a general chat.
+    # Null for library starts, resumes, and restarts.
+    suggested_by_session = models.ForeignKey(
+        "self",
+        related_name="suggested_runs",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+    )
+
     # The shared database already has this NOT NULL column. Session inserts
     # that omit it are rejected, which is what fails POST /sessions.
     authoring_test = models.BooleanField(default=False, db_default=False)
@@ -170,15 +180,22 @@ class Session(SmartModel):
             BADGE_RULE_DISTINCT_EXERCISES,
             BADGE_RULE_EXERCISE_RUNS,
             BADGE_RULE_EXERCISE_STREAK_DAYS,
+            BADGE_RULE_SUGGESTED_EXERCISE_RUNS,
         )
 
         schedule_badge_evaluation(self.consumer_id, BADGE_RULE_EXERCISE_RUNS)
         schedule_badge_evaluation(self.consumer_id, BADGE_RULE_EXERCISE_STREAK_DAYS)
         schedule_badge_evaluation(self.consumer_id, BADGE_RULE_DISTINCT_EXERCISES)
+        schedule_badge_evaluation(self.consumer_id, BADGE_RULE_SUGGESTED_EXERCISE_RUNS)
         return self
 
     @staticmethod
-    def get_or_create(consumer, exercise: Exercise = None, force_new: bool = False):
+    def get_or_create(
+        consumer,
+        exercise: Exercise = None,
+        force_new: bool = False,
+        suggested_by_session=None,
+    ):
         from ..participant.models import Participant
         from ..exercise.pre_exercise import should_run_pre_exercise_checkin
 
@@ -192,6 +209,9 @@ class Session(SmartModel):
             ).exclude(close_reason=Constants.CLOSE_REASON_HIGH_RISK)
             if force_new:
                 paused.update(abandoned=True)
+                # Restarting abandons the paused run and opens a fresh one.
+                # That fresh run is not a suggestion start.
+                suggested_by_session = None
             else:
                 existing = paused.order_by("-updated_at", "-created_at").first()
                 if existing:
@@ -232,6 +252,8 @@ class Session(SmartModel):
             total_steps_no=total_steps_no,
             current_step_no=current_step_no,
         )
+        if exercise is not None and suggested_by_session is not None:
+            create_kwargs["suggested_by_session"] = suggested_by_session
         from ..utils.SessionStateMachine import initial_state
 
         create_kwargs["state"] = initial_state(exercise, run_pre_exercise)

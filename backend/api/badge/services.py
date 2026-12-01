@@ -215,6 +215,19 @@ def count_distinct_exercises(consumer) -> int:
     )
 
 
+def count_suggested_exercise_runs(consumer) -> int:
+    """Completed runs opened from an accepted Toni suggestion.
+
+    The link is suggested_by_session. Library starts, resumes, and restarts
+    leave it empty. The filter is completed_runs_queryset.
+    """
+    from ..run.services import completed_runs_queryset
+
+    return completed_runs_queryset(consumer).filter(
+        suggested_by_session__isnull=False
+    ).count()
+
+
 def count_check_in_days(consumer) -> int:
     """Distinct check-in dates. submitted_on is already that calendar day.
 
@@ -241,6 +254,7 @@ COUNTERS = {
     Constants.BADGE_RULE_REFLECTION_STREAK_DAYS: count_reflection_streak_days,
     Constants.BADGE_RULE_CHECK_IN_DAYS: count_check_in_days,
     Constants.BADGE_RULE_DISTINCT_EXERCISES: count_distinct_exercises,
+    Constants.BADGE_RULE_SUGGESTED_EXERCISE_RUNS: count_suggested_exercise_runs,
 }
 
 

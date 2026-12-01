@@ -72,6 +72,7 @@ class SessionListSerializer(ListModelSerializer):
             "authoring_test",
             "run_summary",
             "resume_dismissed_at",
+            "suggested_by_session",
         ]
     
     @classmethod
