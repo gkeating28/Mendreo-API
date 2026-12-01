@@ -13,6 +13,7 @@ from api.badge.services import (
     count_chat_sessions,
     count_check_in_days,
     count_check_ins,
+    count_distinct_exercises,
     count_exercise_runs,
     count_exercise_streak_days,
     count_reflected_runs,
@@ -253,6 +254,43 @@ class BadgeDayRuleTests(TestCase):
             submitted_on=date(2026, 11, 3),
         )
         self.assertEqual(count_check_in_days(self.consumer), 2)
+
+    def test_distinct_exercises_count_each_exercise_once(self):
+        other = _exercise(1)
+        _run(self.consumer, self.exercise)
+        _run(self.consumer, self.exercise)
+        _run(self.consumer, other)
+        _run(self.consumer, self.exercise, abandoned=True)
+        _run(self.consumer, other, authoring_test=True)
+        Session.objects.create(
+            consumer=self.consumer,
+            exercise=None,
+            completed=True,
+            abandoned=False,
+            authoring_test=False,
+        )
+        self.assertEqual(count_distinct_exercises(self.consumer), 2)
+
+        badge = _badge(Constants.BADGE_RULE_DISTINCT_EXERCISES, 2, title="Two exercises")
+        self.assertEqual(progress_for(self.consumer)[0]["progress"], {"current": 2, "target": 2})
+        self.assertFalse(progress_for(self.consumer)[0]["earned"])
+        self.assertEqual(
+            evaluate_badges(self.consumer, Constants.BADGE_RULE_DISTINCT_EXERCISES),
+            1,
+        )
+        self.assertEqual(
+            evaluate_badges(self.consumer, Constants.BADGE_RULE_DISTINCT_EXERCISES),
+            0,
+        )
+        self.assertEqual(BadgeAward.objects.filter(badge=badge).count(), 1)
+        earned = progress_for(self.consumer)[0]
+        self.assertTrue(earned["earned"])
+        self.assertEqual(earned["progress"], {"current": 2, "target": 2})
+
+        capped = _badge(Constants.BADGE_RULE_DISTINCT_EXERCISES, 1, title="One exercise", order=2)
+        row = next(item for item in progress_for(self.consumer) if item["id"] == capped.id)
+        self.assertEqual(row["progress"], {"current": 1, "target": 1})
+        self.assertFalse(row["earned"])
 
     def test_streak_days_follow_the_user_settings_timezone(self):
         UserSettings.objects.create(user=self.consumer.user, timezone="Pacific/Auckland")
@@ -569,6 +607,20 @@ class BadgeHookTests(TestCase):
             1,
         )
 
+    def test_mark_completed_awards_distinct_exercises(self):
+        _badge(Constants.BADGE_RULE_DISTINCT_EXERCISES, 1)
+        session = Session.objects.create(
+            consumer=self.consumer,
+            exercise=self.exercise,
+            completed=False,
+        )
+        with _quiet_close(), self.captureOnCommitCallbacks(execute=True):
+            session.mark_completed()
+        self.assertEqual(
+            BadgeAward.objects.filter(badge__rule=Constants.BADGE_RULE_DISTINCT_EXERCISES).count(),
+            1,
+        )
+
 
 class BadgeBackfillTests(TestCase):
     def setUp(self):
@@ -666,6 +718,22 @@ class BadgeBackfillTests(TestCase):
         second = self._run_command("--apply")
         self.assertIn("candidates 0", second)
         self.assertIn("awarded 0", second)
+
+    def test_backfill_counts_historic_distinct_exercises(self):
+        badge = _badge(Constants.BADGE_RULE_DISTINCT_EXERCISES, 2, title="Two exercises")
+        _run(self.consumer, self.exercise)
+        _run(self.consumer, self.exercise)
+        _run(self.consumer, _exercise(1))
+
+        dry = self._run_command()
+        self.assertIn("candidates 1", dry)
+        self.assertIn("awarded 0", dry)
+        self.assertFalse(BadgeAward.objects.filter(badge=badge).exists())
+
+        applied = self._run_command("--apply")
+        self.assertIn("candidates 1", applied)
+        self.assertIn("awarded 1", applied)
+        self.assertEqual(BadgeAward.objects.filter(badge=badge).count(), 1)
 
 
 class BadgeApiTests(BaseTest):
@@ -1151,6 +1219,12 @@ class BadgeApiTests(BaseTest):
         created = self._post_badge(self._body(rule=Constants.BADGE_RULE_REFLECTION_STREAK_DAYS, threshold=1))
         self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.json)
         self.assertEqual(created.json["rule"], Constants.BADGE_RULE_REFLECTION_STREAK_DAYS)
+
+        distinct = self._post_badge(
+            self._body(title="Different exercises", rule=Constants.BADGE_RULE_DISTINCT_EXERCISES, threshold=2)
+        )
+        self.assertEqual(distinct.status_code, status.HTTP_201_CREATED, distinct.json)
+        self.assertEqual(distinct.json["rule"], Constants.BADGE_RULE_DISTINCT_EXERCISES)
 
         unknown = self._post_badge(self._body(title="Unknown rule", rule="calendar_days"))
         self.assertEqual(unknown.status_code, status.HTTP_400_BAD_REQUEST, unknown.json)

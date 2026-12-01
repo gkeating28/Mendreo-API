@@ -198,6 +198,23 @@ def longest_reflection_streak_days(consumer) -> int:
     return _longest_streak(_reflection_days(consumer))
 
 
+def count_distinct_exercises(consumer) -> int:
+    """Different exercises with at least one completed run.
+
+    Repeat runs of the same exercise count once. The filter is
+    completed_runs_queryset: completed, not abandoned, not an authoring test.
+    """
+    from ..run.services import completed_runs_queryset
+
+    return (
+        completed_runs_queryset(consumer)
+        .order_by()
+        .values("exercise_id")
+        .distinct()
+        .count()
+    )
+
+
 def count_check_in_days(consumer) -> int:
     """Distinct check-in dates. submitted_on is already that calendar day.
 
@@ -223,6 +240,7 @@ COUNTERS = {
     Constants.BADGE_RULE_EXERCISE_STREAK_DAYS: count_exercise_streak_days,
     Constants.BADGE_RULE_REFLECTION_STREAK_DAYS: count_reflection_streak_days,
     Constants.BADGE_RULE_CHECK_IN_DAYS: count_check_in_days,
+    Constants.BADGE_RULE_DISTINCT_EXERCISES: count_distinct_exercises,
 }
 
 

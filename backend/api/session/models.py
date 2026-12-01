@@ -166,10 +166,15 @@ class Session(SmartModel):
 
         close_session(self, "completed")
         from ..badge.services import schedule_badge_evaluation
-        from ..utils.Constants import BADGE_RULE_EXERCISE_RUNS, BADGE_RULE_EXERCISE_STREAK_DAYS
+        from ..utils.Constants import (
+            BADGE_RULE_DISTINCT_EXERCISES,
+            BADGE_RULE_EXERCISE_RUNS,
+            BADGE_RULE_EXERCISE_STREAK_DAYS,
+        )
 
         schedule_badge_evaluation(self.consumer_id, BADGE_RULE_EXERCISE_RUNS)
         schedule_badge_evaluation(self.consumer_id, BADGE_RULE_EXERCISE_STREAK_DAYS)
+        schedule_badge_evaluation(self.consumer_id, BADGE_RULE_DISTINCT_EXERCISES)
         return self
 
     @staticmethod
