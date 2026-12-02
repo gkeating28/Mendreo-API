@@ -261,8 +261,8 @@ COUNTERS = {
 def count_milestone(consumer, key) -> int:
     """1 when this consumer has reported that milestone, otherwise 0.
 
-    Milestone badges are not in COUNTERS. Each badge names its own key, and
-    backfill does not count these because nothing was stored before the report.
+    Milestone badges are not in COUNTERS. Each badge names its own key.
+    A consumer with no row for that key counts as 0.
     """
     if not key:
         return 0
@@ -290,10 +290,8 @@ def record_milestone(consumer, key):
 def count_for_backfill(consumer, rule: str) -> int:
     """Live counts, except streak badges use the longest streak ever.
 
-    A milestone has no history, so this stays 0 and backfill awards nothing.
+    Milestone badges are counted per key in backfill_badges.
     """
-    if rule == Constants.BADGE_RULE_MILESTONE:
-        return 0
     if rule == Constants.BADGE_RULE_EXERCISE_STREAK_DAYS:
         return longest_exercise_streak_days(consumer)
     if rule == Constants.BADGE_RULE_REFLECTION_STREAK_DAYS:
@@ -514,7 +512,7 @@ def backfill_badges(*, apply: bool) -> tuple[int, int]:
     """Award published earnable badges already earned. seen_at matches awarded_at.
 
     Badges that are not earnable, or have no rule, are skipped.
-    Milestone badges have no history, so they are skipped too.
+    A milestone badge counts only when that consumer already has the row.
     Returns (candidates, awarded). Dry runs write nothing and report awarded 0.
     """
     badges = list(_awardable_badges().order_by("order", "id"))
@@ -535,13 +533,15 @@ def backfill_badges(*, apply: bool) -> tuple[int, int]:
             )
         )
         for badge in badges:
-            if badge.rule == Constants.BADGE_RULE_MILESTONE:
-                continue
             if not badge.earnable or not badge.rule:
                 continue
             if badge.id in existing or badge.threshold < 1:
                 continue
-            if counts.get(badge.rule, 0) < badge.threshold:
+            if badge.rule == Constants.BADGE_RULE_MILESTONE:
+                count = count_milestone(consumer, badge.milestone_key)
+            else:
+                count = counts.get(badge.rule, 0)
+            if count < badge.threshold:
                 continue
             candidates += 1
             if not apply:

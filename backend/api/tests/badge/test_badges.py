@@ -777,34 +777,70 @@ class BadgeBackfillTests(TestCase):
         self.assertIn("awarded 1", applied)
         self.assertEqual(BadgeAward.objects.filter(badge=badge).count(), 1)
 
-    def test_backfill_skips_milestone_badges(self):
+    def test_backfill_awards_a_recorded_milestone(self):
         badge = _badge(
             Constants.BADGE_RULE_MILESTONE,
             1,
             title="Finished the tour",
             milestone_key=Constants.BADGE_MILESTONE_TOUR_FINISHED,
         )
+        other_key = _badge(
+            Constants.BADGE_RULE_MILESTONE,
+            1,
+            title="Opened insights",
+            order=2,
+            milestone_key=Constants.BADGE_MILESTONE_INSIGHTS_OPENED,
+        )
+        coming = _badge(
+            Constants.BADGE_RULE_MILESTONE,
+            1,
+            title="Coming soon",
+            order=3,
+            earnable=False,
+            milestone_key=Constants.BADGE_MILESTONE_PUSH_ENABLED,
+        )
+        draft = _badge(
+            Constants.BADGE_RULE_MILESTONE,
+            1,
+            title="Draft tour",
+            order=4,
+            status=Constants.BADGE_STATUS_DRAFT,
+            milestone_key=Constants.BADGE_MILESTONE_TOUR_FINISHED,
+        )
+        without_row = _consumer()
+
+        empty = self._run_command()
+        self.assertIn("candidates 0", empty)
+        self.assertIn("awarded 0", empty)
+
         ConsumerMilestone.objects.create(
             consumer=self.consumer,
             key=Constants.BADGE_MILESTONE_TOUR_FINISHED,
             achieved_at=timezone.now(),
         )
-        _badge(
-            Constants.BADGE_RULE_MILESTONE,
-            1,
-            title="Coming soon",
-            order=2,
-            earnable=False,
-            milestone_key=Constants.BADGE_MILESTONE_PUSH_ENABLED,
+        ConsumerMilestone.objects.create(
+            consumer=self.consumer,
+            key=Constants.BADGE_MILESTONE_PUSH_ENABLED,
+            achieved_at=timezone.now(),
         )
 
         dry = self._run_command()
-        self.assertIn("candidates 0", dry)
+        self.assertIn("candidates 1", dry)
         self.assertIn("awarded 0", dry)
-        applied = self._run_command("--apply")
-        self.assertIn("candidates 0", applied)
-        self.assertIn("awarded 0", applied)
         self.assertFalse(BadgeAward.objects.filter(badge=badge).exists())
+
+        applied = self._run_command("--apply")
+        self.assertIn("candidates 1", applied)
+        self.assertIn("awarded 1", applied)
+        self.assertEqual(BadgeAward.objects.filter(badge=badge).count(), 1)
+        self.assertFalse(BadgeAward.objects.filter(badge=other_key).exists())
+        self.assertFalse(BadgeAward.objects.filter(badge=coming).exists())
+        self.assertFalse(BadgeAward.objects.filter(badge=draft).exists())
+        self.assertFalse(BadgeAward.objects.filter(consumer=without_row).exists())
+
+        second = self._run_command("--apply")
+        self.assertIn("candidates 0", second)
+        self.assertIn("awarded 0", second)
 
     def test_backfill_counts_historic_suggested_runs(self):
         badge = _badge(Constants.BADGE_RULE_SUGGESTED_EXERCISE_RUNS, 1, title="Tried a suggestion")
@@ -1641,4 +1677,48 @@ class BadgeApiTests(BaseTest):
                 consumer=self.consumer_one,
                 key=Constants.BADGE_MILESTONE_INSIGHTS_OPENED,
             ).exists()
+        )
+
+    def test_repeat_post_awards_an_existing_milestone_once(self):
+        created = self._post_badge(
+            self._body(
+                title="Finished the tour",
+                rule=Constants.BADGE_RULE_MILESTONE,
+                threshold=1,
+                milestone_key=Constants.BADGE_MILESTONE_TOUR_FINISHED,
+                status=Constants.BADGE_STATUS_PUBLISHED,
+            )
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.json)
+        ConsumerMilestone.objects.create(
+            consumer=self.consumer_one,
+            key=Constants.BADGE_MILESTONE_TOUR_FINISHED,
+            achieved_at=timezone.now(),
+        )
+        self.assertFalse(
+            BadgeAward.objects.filter(consumer=self.consumer_one, badge_id=created.json["id"]).exists()
+        )
+
+        first = ApiTestCase._post(
+            "/progress/milestones",
+            {"key": Constants.BADGE_MILESTONE_TOUR_FINISHED},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(first.status_code, status.HTTP_200_OK, first.json)
+        self.assertEqual(first.json["key"], Constants.BADGE_MILESTONE_TOUR_FINISHED)
+        self.assertEqual(
+            BadgeAward.objects.filter(consumer=self.consumer_one, badge_id=created.json["id"]).count(),
+            1,
+        )
+
+        second = ApiTestCase._post(
+            "/progress/milestones",
+            {"key": Constants.BADGE_MILESTONE_TOUR_FINISHED},
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(second.status_code, status.HTTP_200_OK, second.json)
+        self.assertEqual(second.json["achieved_at"], first.json["achieved_at"])
+        self.assertEqual(
+            BadgeAward.objects.filter(consumer=self.consumer_one, badge_id=created.json["id"]).count(),
+            1,
         )

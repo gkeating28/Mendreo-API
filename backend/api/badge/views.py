@@ -173,9 +173,8 @@ class ProgressMilestones(SmartAPIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         consumer = self.get_consumer_from_request()
-        milestone, created = record_milestone(consumer, key)
-        if created:
-            schedule_badge_evaluation(consumer, Constants.BADGE_RULE_MILESTONE)
+        milestone, _created = record_milestone(consumer, key)
+        schedule_badge_evaluation(consumer, Constants.BADGE_RULE_MILESTONE)
         return Response(
             {"key": milestone.key, "achieved_at": milestone.achieved_at.isoformat()},
             status=status.HTTP_200_OK,
