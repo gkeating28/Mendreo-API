@@ -1,12 +1,17 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from django.core.cache import cache
 from django.test import SimpleTestCase
+from rest_framework import status
 
 from ...message.models import Message
 from ...participant.models import Participant
 from ...session.models import Session, SessionStep
 from ...step.models import Step
+from ...agent.models import Agent as AgentModel
+from ...message.serializers import MessageListSerializer
+from ...setting.models import Setting
 from ...utils import Constants
 from ...utils.Agent import (
     ExerciseStateResponse,
@@ -20,10 +25,12 @@ from ...utils.prompt_debug import reply_style_report
 from ...utils.reply_style import (
     normalise_reply,
     reply_ends_mid_sentence,
+    reply_leave_reason,
     reply_leaves_the_step,
 )
 from ...utils.step_script import next_instruction
 from ...utils.turn_hint import LAST_STEP_HINT, NOT_THE_LAST_STEP_HINT, ON_STEP_FALLBACK
+from ..TestCase import TestCase
 from ..utils.BaseTest import BaseTest
 from ..utils.manager import General
 
@@ -315,7 +322,7 @@ class ReplyStyleTests(SimpleTestCase):
             )
         )
 
-    def test_off_script_hold_drops_the_technique_and_readiness(self):
+    def test_off_script_hold_replaces_the_text_and_keeps_the_goal(self):
         from ...utils.Agent import _hold_on_step
 
         class Reply:
@@ -328,13 +335,85 @@ class ReplyStyleTests(SimpleTestCase):
 
         reply = Reply()
         _hold_on_step(reply)
+        self.assertEqual(reply.text, ON_STEP_FALLBACK)
         self.assertNotIn("refram", reply.text.lower())
-        self.assertTrue(reply.text.endswith("?"))
         self.assertEqual(reply.suggested_responses, [])
-        self.assertEqual(reply.question_kind, "open")
-        self.assertFalse(reply.asks_readiness)
-        self.assertFalse(reply.step_goal_met)
-        self.assertFalse(reply.is_step_complete)
+        self.assertEqual(reply.question_kind, "readiness")
+        self.assertTrue(reply.asks_readiness)
+        self.assertTrue(reply.step_goal_met)
+        self.assertTrue(reply.is_step_complete)
+
+    def test_breathing_the_step_does_not_name_is_flagged_including_an_echo(self):
+        instructions = (
+            "Gently challenge the alternative action to make sure it is workable. "
+            "Bring up the settings they described. "
+            "Ask if the alternative can be used in those situations. "
+            "Ask what they will do if they cannot use it. "
+            "Summarise their decisions."
+        )
+        suggested = "Try a breathing exercise when you cannot use that action at your desk."
+        echoed = "You'll focus on your breathing."
+        self.assertTrue(reply_leaves_the_step(suggested, instructions))
+        self.assertEqual(
+            reply_leave_reason(suggested, instructions),
+            {"rule": "offered_activity", "match": "breathing"},
+        )
+        self.assertTrue(reply_leaves_the_step(echoed, instructions))
+        self.assertEqual(
+            reply_leave_reason(echoed, instructions),
+            {"rule": "offered_activity", "match": "breathing"},
+        )
+
+    def test_a_technique_the_user_named_can_be_discussed(self):
+        instructions = (
+            "Gently challenge the alternative action to make sure it is workable. "
+            "Bring up the settings they described. "
+            "Ask if the alternative can be used in those situations. "
+            "Ask what they will do if they cannot use it. "
+            "Summarise their decisions."
+        )
+        reply = (
+            "Let's think about whether your breathing exercises would work with friends. "
+            "What might get in the way?"
+        )
+        messages = [
+            {"role": "user", "text": "I'll use my breathing exercises"},
+            {"role": "assistant", "text": "We could try grounding as well."},
+        ]
+        self.assertFalse(reply_leaves_the_step(reply, instructions, messages))
+        self.assertIsNone(reply_leave_reason(reply, instructions, messages))
+
+    def test_breathing_the_user_did_not_name_is_still_flagged(self):
+        instructions = (
+            "Gently challenge the alternative action to make sure it is workable."
+        )
+        reply = "Try a breathing exercise when you cannot use that action at your desk."
+        messages = [{"role": "user", "text": "I'll take a short walk instead."}]
+        self.assertEqual(
+            reply_leave_reason(reply, instructions, messages),
+            {"rule": "offered_activity", "match": "breathing"},
+        )
+
+    def test_meditation_does_not_allow_a_grounding_offer(self):
+        instructions = "Ask what they will do if they cannot use that action."
+        reply = "A grounding technique can help when you cannot use that action."
+        messages = [{"role": "user", "text": "meditation"}]
+        self.assertEqual(
+            reply_leave_reason(reply, instructions, messages),
+            {"rule": "offered_activity", "match": "grounding"},
+        )
+
+    def test_a_word_only_toni_used_is_not_allowed(self):
+        instructions = "Ask what they will do if they cannot use that action."
+        reply = "Try a breathing exercise when you cannot use that action at your desk."
+        messages = [
+            {"role": "assistant", "text": "Breathing can help at your desk."},
+            {"role": "user", "text": "I'll stick with the action I named."},
+        ]
+        self.assertEqual(
+            reply_leave_reason(reply, instructions, messages),
+            {"rule": "offered_activity", "match": "breathing"},
+        )
 
     def test_banned_openings_are_removed(self):
         self.assertEqual(
@@ -592,6 +671,166 @@ class FinishEarlyRetryTests(BaseTest):
         self.assertEqual(len(calls), 2)
         self.assertEqual(response.text, "Are you ready to move on?")
         self.assertNotIn(ON_STEP_FALLBACK, response.text)
+
+    def test_a_hold_keeps_the_goal_and_stores_the_original_for_debug_only(self):
+        session = self._session(4)
+        Setting.objects.update_or_create(
+            key=Constants.SETTING_KEY_CHAT_DEBUG_ENABLED,
+            defaults={"value": "true"},
+        )
+        Setting.objects.update_or_create(
+            key=Constants.SETTING_KEY_STORE_TURN_PROMPTS,
+            defaults={"value": "true"},
+        )
+        cache.clear()
+        user = Participant.objects.filter(session=session, consumer__isnull=False).first()
+        user_message = Message.objects.create(
+            session=session,
+            sender=user,
+            text="I'll focus on that action at my desk.",
+        )
+        original = "Try a breathing exercise when you cannot use that action at your desk."
+
+        class _FakeAgent:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def tool(self, func=None, **kwargs):
+                if func is None:
+                    return lambda fn: fn
+                return func
+
+            def run_sync(self, user_prompt="", **kwargs):
+                output = ExerciseStateResponse(
+                    text=original,
+                    reasoning="The step is done.",
+                    suggested_responses=["Tell me more"],
+                    step_goal_met=True,
+                    asks_readiness=True,
+                )
+                return SimpleNamespace(
+                    output=output,
+                    usage=lambda: SimpleNamespace(input_tokens=1, output_tokens=1),
+                )
+
+        with (
+            patch("api.utils.Agent.build_pydantic_model", return_value=(object(), None)),
+            patch("api.utils.Agent.Agent", _FakeAgent),
+            patch(
+                "api.utils.extraction.check_done_when",
+                return_value={"met": True, "missing": ""},
+            ) as checker,
+        ):
+            agent_message = AgentModel.get_response(session, user_message)
+
+        checker.assert_called()
+        agent_message.refresh_from_db()
+        session.refresh_from_db()
+        self.assertEqual(agent_message.text, ON_STEP_FALLBACK)
+        hold = agent_message.usage["on_step_hold"]
+        self.assertTrue(hold["held"])
+        self.assertEqual(hold["original_text"], original)
+        self.assertEqual(hold["rule"], "offered_activity")
+        self.assertEqual(hold["match"], "breathing")
+        self.assertTrue(agent_message.usage["step_decision"]["model"]["step_goal_met"])
+        self.assertTrue(agent_message.usage["step_decision"]["check_done_when"]["met"])
+        self.assertEqual(session.state, Constants.SESSION_STATE_AWAITING_READY)
+        self.assertEqual(
+            agent_message.suggested_responses,
+            [Constants.CHIP_READY_YES, Constants.CHIP_NOT_YET],
+        )
+        listed = MessageListSerializer(agent_message).data
+        self.assertNotIn("on_step_hold", listed["usage"])
+        self.assertNotIn(original, str(listed))
+        debug = TestCase._get(
+            f"/messages/{agent_message.id}/debug",
+            access_token=self.consumer_one_access_token,
+        )
+        self.assertEqual(debug.status_code, status.HTTP_200_OK, debug.json)
+        self.assertEqual(debug.json["on_step_hold"], hold)
+        off_script = next(
+            row for row in debug.json["decisions"] if row["type"] == "off_script"
+        )
+        self.assertEqual(off_script["inputs"]["original_text"], original)
+        self.assertEqual(off_script["inputs"]["rule"], "offered_activity")
+
+    def test_a_held_question_still_runs_done_when_without_a_readiness_ask(self):
+        from ...utils.SessionStateMachine import on_model_turn
+
+        session = self._session(4)
+        agent = Participant.objects.filter(session=session, agent__isnull=False).first()
+        message = Message.objects.create(
+            session=session,
+            sender=agent,
+            text=ON_STEP_FALLBACK,
+            suggested_responses=[],
+            usage={
+                "on_step_hold": {
+                    "held": True,
+                    "original_text": "Try a breathing exercise.",
+                    "rule": "offered_activity",
+                    "match": "breathing",
+                }
+            },
+        )
+        response = ExerciseStateResponse(
+            text=ON_STEP_FALLBACK,
+            reasoning="The step is done.",
+            suggested_responses=[],
+            step_goal_met=True,
+            asks_readiness=False,
+        )
+        with patch(
+            "api.utils.extraction.check_done_when",
+            return_value={"met": True, "missing": ""},
+        ) as checker:
+            on_model_turn(session, message, response)
+        checker.assert_called_once()
+        session.refresh_from_db()
+        message.refresh_from_db()
+        step = session.session_steps.get(order=3)
+        self.assertIsNotNone(step.goal_met_at)
+        self.assertEqual(session.state, Constants.SESSION_STATE_STEP_ACTIVE)
+        self.assertEqual(message.text, ON_STEP_FALLBACK)
+        self.assertEqual(message.suggested_responses or [], [])
+        self.assertFalse(message.usage["step_decision"]["accepted"]["asks_readiness"])
+        self.assertTrue(message.usage["step_decision"]["check_done_when"]["met"])
+
+    def test_a_held_question_still_rejects_a_failed_done_when_check(self):
+        from ...utils.SessionStateMachine import on_model_turn
+
+        session = self._session(4)
+        agent = Participant.objects.filter(session=session, agent__isnull=False).first()
+        message = Message.objects.create(
+            session=session,
+            sender=agent,
+            text=ON_STEP_FALLBACK,
+            suggested_responses=[],
+            usage={"on_step_hold": {"held": True, "original_text": "Try breathing.", "rule": "offered_activity", "match": "breathing"}},
+        )
+        response = ExerciseStateResponse(
+            text=ON_STEP_FALLBACK,
+            reasoning="The step is done.",
+            suggested_responses=[],
+            step_goal_met=True,
+            asks_readiness=True,
+        )
+        with patch(
+            "api.utils.extraction.check_done_when",
+            return_value={"met": False, "missing": "the obstacles"},
+        ) as checker:
+            on_model_turn(session, message, response)
+        checker.assert_called_once()
+        session.refresh_from_db()
+        message.refresh_from_db()
+        self.assertIsNone(session.session_steps.get(order=3).goal_met_at)
+        self.assertEqual(session.state, Constants.SESSION_STATE_STEP_ACTIVE)
+        self.assertEqual(message.suggested_responses or [], [])
+        self.assertFalse(message.usage["step_decision"]["accepted"]["step_goal_met"])
+        self.assertEqual(
+            message.usage["step_decision"]["check_done_when"]["missing"],
+            "the obstacles",
+        )
 
 
 class OffersToMoveOnTests(SimpleTestCase):

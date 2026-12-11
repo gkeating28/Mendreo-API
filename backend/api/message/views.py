@@ -171,6 +171,12 @@ def _step_decision(message):
     return decision if isinstance(decision, dict) else None
 
 
+def _on_step_hold(message):
+    usage = message.usage if isinstance(message.usage, dict) else {}
+    hold = usage.get("on_step_hold")
+    return hold if isinstance(hold, dict) else None
+
+
 class MessageDebug(SmartAPIView):
     """Test-only read of the prompt stored for one assistant reply."""
 
@@ -222,6 +228,7 @@ class MessageDebug(SmartAPIView):
                 "system_prompt": prompt.system_prompt,
                 "user_prompt": prompt.user_prompt,
                 "step_decision": _step_decision(message),
+                "on_step_hold": _on_step_hold(message),
                 "layers": prompt_layers(prompt.system_prompt, prompt.user_prompt),
                 "hint_ladder": hint_ladder(prompt.user_prompt),
                 "decisions": list(prompt.decisions or []),

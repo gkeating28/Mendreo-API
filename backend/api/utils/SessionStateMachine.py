@@ -244,7 +244,12 @@ def on_model_turn(session, agent_message, response) -> None:
             inferred_asks = True
         # A question is still waiting for the user's answer, so the goal is not met yet.
         # Code-owned readiness still runs the done-when check. The app appends the question.
-        if text.endswith("?") and not asks and not code_owns:
+        # The on-step fallback is itself a question. That must not throw away
+        # a step_goal_met the model already set; the done-when check still runs.
+        held_reply = isinstance(getattr(agent_message, "usage", None), dict) and bool(
+            (agent_message.usage or {}).get("on_step_hold")
+        )
+        if text.endswith("?") and not asks and not code_owns and not held_reply:
             goal_met = False
 
         accepted_goal = goal_met
