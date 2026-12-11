@@ -155,12 +155,18 @@ def _word_is_in_instructions(word: str, instructions: str) -> bool:
     return False
 
 
+def _unlisted_method_match(text: str, allowed: str) -> str:
+    """The first invited word the step instructions do not name."""
+    for match in _OFFER_LEAD.finditer(text or ""):
+        word = match.group(1)
+        if not _word_is_in_instructions(word, allowed):
+            return word
+    return ""
+
+
 def _offers_unlisted_method(text: str, allowed: str) -> bool:
     """True when the reply invites something the step instructions do not name."""
-    for match in _OFFER_LEAD.finditer(text or ""):
-        if not _word_is_in_instructions(match.group(1), allowed):
-            return True
-    return False
+    return bool(_unlisted_method_match(text, allowed))
 
 
 def _offered_as_activity(text: str, group: tuple[str, ...]) -> bool:
@@ -195,22 +201,27 @@ def _called_name(raw: str) -> str:
     return name.strip()
 
 
-def _unnamed_technique(text: str, allowed: str) -> bool:
-    """True when the reply names a technique the step script does not."""
+def _unnamed_technique_match(text: str, allowed: str) -> str:
+    """The technique term or called name the step script does not contain."""
     allowed_lower = (allowed or "").lower()
     for group in _TECHNIQUE_GROUPS:
         if any(_contains_term(text, term) for term in group) and not any(
             _contains_term(allowed, term) for term in group
         ):
-            return True
+            return next(term for term in group if _contains_term(text, term))
     for match in _CALLED_ACTIVITY.finditer(text or ""):
         name = _called_name(match.group(1))
         letters = re.sub(r"[^a-z]", "", name.lower())
         if len(letters) < 4:
             continue
         if name.lower() not in allowed_lower:
-            return True
-    return False
+            return name
+    return ""
+
+
+def _unnamed_technique(text: str, allowed: str) -> bool:
+    """True when the reply names a technique the step script does not."""
+    return bool(_unnamed_technique_match(text, allowed))
 
 
 def stay_on_step_catalogue_text() -> str:
@@ -234,52 +245,94 @@ def stay_on_step_catalogue_text() -> str:
     return "\n".join(lines)
 
 
-def reply_leaves_the_step(text: str | None, instructions: str | None) -> bool:
-    """True when a reply starts an activity the live step does not name.
+def _user_session_text(messages) -> str:
+    """Words the user wrote in this exercise. Toni's messages are not included."""
+    parts = []
+    for message in messages or []:
+        if isinstance(message, dict):
+            role = message.get("role")
+            text = message.get("text") or ""
+        else:
+            role = getattr(message, "role", None)
+            text = getattr(message, "text", None) or ""
+        if role != "user":
+            continue
+        stripped = str(text).strip()
+        if stripped:
+            parts.append(stripped)
+    return "\n".join(parts)
 
-    A summary the user can confirm, and the question that asks if they are
-    ready for the next step, are how a step finishes. They stay.
+
+def reply_leave_reason(text: str | None, instructions: str | None, messages=None) -> dict | None:
+    """Which guard rule matched, or None when the reply stays on the step.
+
+    The checks are the same ones reply_leaves_the_step uses, in the same order.
+    ``rule`` names the check. ``match`` is the word or phrase that tripped it.
+    Words from the user's own messages are allowed on the same terms as the step text.
     """
     from .summary_confirmation import is_summary_confirmation
 
     raw = text or ""
     if is_summary_confirmation(raw):
-        return False
+        return None
+    user_text = _user_session_text(messages)
     allowed = instructions or ""
-    if _offers_unlisted_method(raw, allowed):
-        return True
-    if _offered_activity_missing(raw, allowed):
-        return True
-    unnamed = _unnamed_technique(raw, allowed)
+    if user_text:
+        allowed = f"{allowed}\n{user_text}" if allowed else user_text
+    method = _unlisted_method_match(raw, allowed)
+    if method:
+        return {"rule": "unlisted_method", "match": method}
+    offered = _offered_activity_match(raw, allowed)
+    if offered:
+        return {"rule": "offered_activity", "match": offered}
+    unnamed = _unnamed_technique_match(raw, allowed)
     if _STEP_READY.search(raw) and not unnamed:
-        return False
+        return None
     for pattern in _ACTIVITY_PATTERNS:
-        if pattern.search(raw) and not pattern.search(allowed):
-            return True
+        found = pattern.search(raw)
+        if found and not pattern.search(allowed):
+            return {"rule": "activity", "match": found.group(0)}
     # "A method called thought defusion" is a different activity.
     # "Reframe that thought" is not, unless the reply asks them to switch into it.
-    if _called_name_missing(raw, allowed):
-        return True
-    if unnamed and re.search(r"\b(?:give it a try|ready to try)\b", raw, re.IGNORECASE):
-        return True
-    return False
+    called = _called_name_match(raw, allowed)
+    if called:
+        return {"rule": "called_activity", "match": called}
+    attempt = re.search(r"\b(?:give it a try|ready to try)\b", raw, re.IGNORECASE)
+    if unnamed and attempt:
+        return {"rule": "unnamed_technique", "match": unnamed}
+    return None
 
 
-def _offered_activity_missing(text: str, allowed: str) -> bool:
-    """True when the reply offers a technique the live step does not name."""
+def reply_leaves_the_step(text: str | None, instructions: str | None, messages=None) -> bool:
+    """True when a reply starts an activity the live step does not name.
+
+    A summary the user can confirm, and the question that asks if they are
+    ready for the next step, are how a step finishes. They stay.
+    """
+    return reply_leave_reason(text, instructions, messages) is not None
+
+
+def _offered_activity_match(text: str, allowed: str) -> str:
+    """The offered term the live step does not name. Empty when none is offered."""
     for group in _OFFERED_TERMS:
-        if not any(_contains_term(text, term) for term in group):
+        found = next((term for term in group if _contains_term(text, term)), "")
+        if not found:
             continue
         if any(_contains_term(allowed, term) for term in group):
             continue
         if group[0] in {"grounding", "breathing"}:
-            return True
+            return found
         if _offered_as_activity(text, group):
-            return True
-    return False
+            return found
+    return ""
 
 
-def _called_name_missing(text: str, allowed: str) -> bool:
+def _offered_activity_missing(text: str, allowed: str) -> bool:
+    """True when the reply offers a technique the live step does not name."""
+    return bool(_offered_activity_match(text, allowed))
+
+
+def _called_name_match(text: str, allowed: str) -> str:
     allowed_lower = (allowed or "").lower()
     for match in _CALLED_ACTIVITY.finditer(text or ""):
         name = _called_name(match.group(1))
@@ -287,8 +340,12 @@ def _called_name_missing(text: str, allowed: str) -> bool:
         if len(letters) < 4:
             continue
         if name.lower() not in allowed_lower:
-            return True
-    return False
+            return name
+    return ""
+
+
+def _called_name_missing(text: str, allowed: str) -> bool:
+    return bool(_called_name_match(text, allowed))
 
 
 # Longer forms first, so "thank you for sharing" is not cut back to "thank you for".

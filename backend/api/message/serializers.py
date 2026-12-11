@@ -99,6 +99,15 @@ class MessageListSerializer(ListModelSerializer):
 
     def get_exercise_session(self, message):
         return exercise_session_payload_for_message(self, message)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        usage = data.get("usage")
+        if isinstance(usage, dict) and "on_step_hold" in usage:
+            data["usage"] = {
+                key: value for key, value in usage.items() if key != "on_step_hold"
+            }
+        return data
     
     @classmethod
     def get_select_related_fields(cls):

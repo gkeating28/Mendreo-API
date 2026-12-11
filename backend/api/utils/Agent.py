@@ -26,7 +26,12 @@ from ..session.serializers import Session, SessionDetailSerializer
 
 from ..utils import DateUtils, Constants, S3 as S3Utils
 from .SuggestedResponses import sanitize_suggested_responses
-from .reply_style import normalise_reply, reply_ends_mid_sentence, reply_leaves_the_step
+from .reply_style import (
+    normalise_reply,
+    reply_ends_mid_sentence,
+    reply_leave_reason,
+    reply_leaves_the_step,
+)
 from .completion import is_usable_completion_result, pick_completion_result_from_texts
 
 PROMPT_DATE_FORMAT = "%d %B, %Y"
@@ -441,18 +446,15 @@ def _reply_offers_to_move_on(text: str | None) -> bool:
 
 
 def _hold_on_step(response_data) -> None:
-    """Replace an off-script reply so the user is not offered another technique."""
+    """Replace an off-script reply so the user is not offered another technique.
+
+    Only the visible text and the suggested replies change. step_goal_met stays
+    as the model set it, so the done-when check can still accept the step.
+    """
     from .turn_hint import ON_STEP_FALLBACK
 
     response_data.text = ON_STEP_FALLBACK
     response_data.suggested_responses = []
-    response_data.question_kind = Constants.QUESTION_KIND_OPEN
-    if hasattr(response_data, "asks_readiness"):
-        response_data.asks_readiness = False
-    if hasattr(response_data, "step_goal_met"):
-        response_data.step_goal_met = False
-    if hasattr(response_data, "is_step_complete"):
-        response_data.is_step_complete = False
 
 
 def _current_step_instructions(session) -> str | None:
@@ -480,7 +482,33 @@ def _current_step_instructions(session) -> str | None:
     return "\n".join(part.strip() for part in parts if part and part.strip())
 
 
-def _note_reply_decisions(session, *, before, after, on_step_retried, on_step_held, exercise) -> None:
+def _exercise_user_messages(session, latest=None) -> list[dict]:
+    """The user's own lines in this exercise session, for the off-script check."""
+    texts = [
+        text
+        for text in Message.objects.filter(
+            session=session, sender__consumer__isnull=False
+        )
+        .order_by("created_at")
+        .values_list("text", flat=True)
+        if (text or "").strip()
+    ]
+    latest_text = (getattr(latest, "text", None) or "").strip()
+    if latest_text and latest_text not in texts:
+        texts.append(latest_text)
+    return [{"role": "user", "text": text} for text in texts]
+
+
+def _note_reply_decisions(
+    session,
+    *,
+    before,
+    after,
+    on_step_retried,
+    on_step_held,
+    exercise,
+    held=None,
+) -> None:
     from ..message.turn_prompt import note_turn_decision
     from .prompt_debug import reply_style_report
 
@@ -506,6 +534,15 @@ def _note_reply_decisions(session, *, before, after, on_step_retried, on_step_he
             "inputs": {
                 "on_step_retried": bool(on_step_retried),
                 "on_step_held": bool(on_step_held),
+                **(
+                    {
+                        "original_text": held.get("original_text") or "",
+                        "rule": held.get("rule") or "",
+                        "match": held.get("match") or "",
+                    }
+                    if on_step_held and isinstance(held, dict)
+                    else {}
+                ),
             },
         },
     )
@@ -564,6 +601,7 @@ def get_response(session: Session, consumer_message: Message) -> (GeneralRespons
     debug_result = None
     on_step_retried = False
     on_step_held = False
+    held = None
     # Retries reuse this prompt and a freshly built copy of the same history.
     # The hint, when set, is appended to the user message only.
     repair = {"tools": True, "hint": None}
@@ -722,8 +760,18 @@ def get_response(session: Session, consumer_message: Message) -> (GeneralRespons
                     getattr(consumer_message, "id", None),
                 )
         instructions = _current_step_instructions(session)
+        user_messages = (
+            _exercise_user_messages(session, consumer_message)
+            if instructions is not None
+            else None
+        )
         reply_text = getattr(response_data, "text", None)
-        left = instructions is not None and reply_leaves_the_step(reply_text, instructions)
+        left_reason = (
+            reply_leave_reason(reply_text, instructions, user_messages)
+            if instructions is not None
+            else None
+        )
+        left = left_reason is not None
         from .SessionStateMachine import _is_last_step
 
         ending = (
@@ -771,7 +819,7 @@ def get_response(session: Session, consumer_message: Message) -> (GeneralRespons
                     result = retry
                     response_data = retry_data
                     stayed = True
-                elif not reply_leaves_the_step(retry_text, instructions):
+                elif not reply_leaves_the_step(retry_text, instructions, user_messages):
                     result = retry
                     response_data = retry_data
                     stayed = True
@@ -788,8 +836,15 @@ def get_response(session: Session, consumer_message: Message) -> (GeneralRespons
                     getattr(consumer_message, "id", None),
                 )
             if not stayed:
+                original_text = getattr(response_data, "text", None) or ""
                 _hold_on_step(response_data)
                 on_step_held = True
+                held = {
+                    "held": True,
+                    "original_text": original_text,
+                    "rule": (left_reason or {}).get("rule") or "",
+                    "match": (left_reason or {}).get("match") or "",
+                }
         if (
             not session.exercise_id
             and not _offer_decline_turn(session)
@@ -858,6 +913,8 @@ def get_response(session: Session, consumer_message: Message) -> (GeneralRespons
         **usage,
         'response_time_in_sec': round(timer_end - timer_start, 3)
     }
+    if held:
+        usage["on_step_hold"] = held
 
     raw_reply = response_data.text
     response_data.text = normalise_reply(response_data.text)
@@ -874,6 +931,7 @@ def get_response(session: Session, consumer_message: Message) -> (GeneralRespons
         on_step_retried=on_step_retried,
         on_step_held=on_step_held,
         exercise=bool(session.exercise_id),
+        held=held,
     )
     if capture_on():
         remember_reply(raw_reply, response_data.text)
